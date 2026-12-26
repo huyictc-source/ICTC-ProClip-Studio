@@ -85,7 +85,7 @@ const INITIAL_CLIPS = [
 
 export default function App() {
   // App Metadata, License & Auto-Update state
-  const [appInfo, setAppInfo] = useState({ app_name: "ICTC ProClip Studio", version: "1.0.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
+  const [appInfo, setAppInfo] = useState({ app_name: "ICTC Film", version: "2.4.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
   const [license, setLicense] = useState({ status: "trial", trial_days_left: 7, machine_id: "ICTC-LOADING", can_export_hd: true });
   const [updateInfo, setUpdateInfo] = useState(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
@@ -1409,9 +1409,11 @@ export default function App() {
       {/* TOP FILMORA 14 PRO HEADER */}
       <header className="h-12 shrink-0 border-b border-[#272b33] bg-[#14171c] px-4 flex items-center justify-between gap-3 z-40">
         <div className="flex items-center gap-2.5">
-          <div className="w-8 h-8 rounded-lg gold-glow-btn flex items-center justify-center text-slate-950 font-black text-xs">
-            ICTC
-          </div>
+          <img
+            src="/icons/ictc-film-64.png"
+            alt="ICTC Film"
+            className="w-8 h-8 rounded-lg shadow-md shadow-[#00d2b8]/30 shrink-0"
+          />
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-sm font-black tracking-wide text-white">{appInfo.app_name}</h1>

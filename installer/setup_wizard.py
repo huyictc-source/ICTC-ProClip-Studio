@@ -11,8 +11,8 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 import zipfile
 
-APP_NAME = "ICTC ProClip Studio"
-APP_VERSION = "2.3.0"
+APP_NAME = "ICTC Film"
+APP_VERSION = "2.4.0"
 
 
 def _payload_path() -> Path:
@@ -20,12 +20,20 @@ def _payload_path() -> Path:
     return base / "app_payload.zip"
 
 
-def _create_shortcut(target_exe: Path, shortcut_path: Path, working_dir: Path) -> None:
+def _icon_path() -> Path:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    p = base / "ictc_film.ico"
+    return p if p.exists() else Path(__file__).resolve().parent.parent / "assets" / "brand" / "ictc_film.ico"
+
+
+def _create_shortcut(target_exe: Path, shortcut_path: Path, working_dir: Path, icon_path: Path | None = None) -> None:
+    icon_line = f'$s.IconLocation = "{icon_path},0"; ' if icon_path and icon_path.exists() else ""
     ps = (
         f'$ws = New-Object -ComObject WScript.Shell; '
         f'$s = $ws.CreateShortcut("{shortcut_path}"); '
         f'$s.TargetPath = "{target_exe}"; '
         f'$s.WorkingDirectory = "{working_dir}"; '
+        f'{icon_line}'
         f'$s.Description = "{APP_NAME} v{APP_VERSION}"; '
         f'$s.Save()'
     )
@@ -43,8 +51,14 @@ class SetupWizard(tk.Tk):
         self.geometry("560x400")
         self.resizable(False, False)
         self.configure(bg="#060b18")
+        ico = _icon_path()
+        if ico.exists():
+            try:
+                self.iconbitmap(str(ico))
+            except Exception:
+                pass
 
-        default_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ICTC_ProClip_Studio"
+        default_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ICTC_Film"
         self.install_dir = tk.StringVar(value=str(default_dir))
         self.create_desktop = tk.BooleanVar(value=True)
         self.launch_after = tk.BooleanVar(value=True)
@@ -202,12 +216,13 @@ class SetupWizard(tk.Tk):
                         check=False,
                     )
 
-            exe_path = dest / "ICTC_ProClip_Studio.exe"
+            exe_path = dest / "ICTC_Film.exe"
+            ico_dest = dest / "assets" / "brand" / "ictc_film.ico"
             if self.create_desktop.get() and exe_path.exists():
                 self._set_progress(92, "Đang tạo Shortcut Desktop & Start Menu...")
                 desktop = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Desktop"
                 if desktop.exists():
-                    _create_shortcut(exe_path, desktop / f"{APP_NAME}.lnk", dest)
+                    _create_shortcut(exe_path, desktop / f"{APP_NAME}.lnk", dest, ico_dest)
                 start_menu = (
                     Path(os.environ.get("APPDATA", str(Path.home())))
                     / "Microsoft"
@@ -216,7 +231,7 @@ class SetupWizard(tk.Tk):
                     / "Programs"
                 )
                 if start_menu.exists():
-                    _create_shortcut(exe_path, start_menu / f"{APP_NAME}.lnk", dest)
+                    _create_shortcut(exe_path, start_menu / f"{APP_NAME}.lnk", dest, ico_dest)
 
             self._set_progress(100, f"✅ Cài đặt hoàn tất tại {dest}")
 

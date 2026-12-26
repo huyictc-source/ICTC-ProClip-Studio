@@ -31,15 +31,19 @@ def main() -> None:
     # 1. Build Frontend production bundle
     run(["cmd", "/c", "npm run build"], cwd=ROOT / "frontend")
 
-    # 2. Build standalone ICTC_ProClip_Studio.exe launcher
+    icon_file = ROOT / "assets" / "brand" / "ictc_film.ico"
+    icon_args = ["--icon", str(icon_file)] if icon_file.exists() else []
+
+    # 2. Build standalone ICTC_Film.exe launcher with official ICTC Film icon
     launcher_dist = BUILD_TMP / "launcher_dist"
     run([
         PYINSTALLER,
         "--noconfirm",
         "--onefile",
         "--windowed",
+        *icon_args,
         "--name",
-        "ICTC_ProClip_Studio",
+        "ICTC_Film",
         "--distpath",
         str(launcher_dist),
         "--workpath",
@@ -49,17 +53,24 @@ def main() -> None:
         str(ROOT / "ICTC_ProClip_Studio.pyw"),
     ])
 
-    launcher_exe = launcher_dist / "ICTC_ProClip_Studio.exe"
-    shutil.copy2(launcher_exe, RELEASE_DIR / "ICTC_ProClip_Studio.exe")
+    launcher_exe = launcher_dist / "ICTC_Film.exe"
+    shutil.copy2(launcher_exe, RELEASE_DIR / "ICTC_Film.exe")
 
     # 3. Create app_payload.zip containing everything needed for a clean PC install
     payload_zip = BUILD_TMP / "app_payload.zip"
     with zipfile.ZipFile(payload_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        zf.write(launcher_exe, "ICTC_ProClip_Studio.exe")
+        zf.write(launcher_exe, "ICTC_Film.exe")
         for rel in ("version.json", "README.md", "Launch_ICTC_ProClip_Studio.bat", "ICTC_ProClip_Studio.pyw"):
             p = ROOT / rel
             if p.exists():
                 zf.write(p, rel)
+
+        # Official brand icon kit
+        brand_root = ROOT / "assets" / "brand"
+        if brand_root.exists():
+            for p in brand_root.rglob("*"):
+                if p.is_file():
+                    zf.write(p, f"assets/brand/{p.relative_to(brand_root).as_posix()}")
 
         # Backend python source + requirements
         for p in (ROOT / "backend").glob("*.py"):
@@ -76,17 +87,20 @@ def main() -> None:
             if p.is_file():
                 zf.write(p, f"frontend/dist/{p.relative_to(dist_root).as_posix()}")
 
-    # 4. Build single-file Windows GUI Setup Installer EXE
-    setup_name = f"ICTC_ProClip_Studio_Setup_v{version}"
+    # 4. Build single-file Windows GUI Setup Installer EXE with ICTC Film icon
+    setup_name = f"ICTC_Film_Setup_v{version}"
+    extra_data = ["--add-data", f"{payload_zip}{os.pathsep}."]
+    if icon_file.exists():
+        extra_data += ["--add-data", f"{icon_file}{os.pathsep}."]
     run([
         PYINSTALLER,
         "--noconfirm",
         "--onefile",
         "--windowed",
+        *icon_args,
         "--name",
         setup_name,
-        "--add-data",
-        f"{payload_zip}{os.pathsep}.",
+        *extra_data,
         "--distpath",
         str(RELEASE_DIR),
         "--workpath",
@@ -97,7 +111,7 @@ def main() -> None:
     ])
 
     final_setup = RELEASE_DIR / f"{setup_name}.exe"
-    print(f"\n[OK] Built Desktop App EXE : {RELEASE_DIR / 'ICTC_ProClip_Studio.exe'}")
+    print(f"\n[OK] Built Desktop App EXE : {RELEASE_DIR / 'ICTC_Film.exe'}")
     print(f"[OK] Built Setup Installer : {final_setup} ({final_setup.stat().st_size / (1024*1024):.2f} MB)")
 
 
