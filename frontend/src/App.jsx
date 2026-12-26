@@ -791,6 +791,22 @@ export default function App() {
         accentColor: "#22d3ee",
         y: 0.24,
       },
+      "callout-box": {
+        name: "Khung khoanh vùng Đỏ",
+        text: "",
+        subtext: "",
+        color: "#ffffff",
+        accentColor: "#ef4444",
+        y: 0.5,
+      },
+      "callout-arrow": {
+        name: "Mũi tên chỉ dẫn Vàng",
+        text: "",
+        subtext: "",
+        color: "#ffffff",
+        accentColor: "#fbbf24",
+        y: 0.5,
+      },
     };
     const p = presets[style] || presets.title;
     const clip = {
@@ -895,6 +911,44 @@ export default function App() {
       setSubtitleCues(built);
       setLeftTab("subtitles");
       setStatusText(`✅ Whisper đã tự động tạo ${built.length} câu phụ đề từ ${item.name}!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // FFmpeg AI FFT Audio Denoise + Loudnorm for selected clip
+  const handleDenoiseClip = async (clip) => {
+    if (!clip?.serverMediaId) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("✨ FFmpeg AI đang lọc tạp âm & chuẩn hóa giọng nói...");
+    try {
+      const res = await fetch(`/api/audio/denoise/${encodeURIComponent(clip.serverMediaId)}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể khử ồn âm thanh.");
+      const id = `clean-${Date.now()}`;
+      const audioEl = new Audio(data.url);
+      audioEl.preload = "auto";
+      mediaElementsRef.current.set(id, audioEl);
+      // Mute original clip & place cleaned audio right below on Track 5!
+      commitClips((prev) => [
+        ...prev.map((c) => (c.id === clip.id ? { ...c, volume: 0 } : c)),
+        {
+          id: `aud-clean-${Date.now()}`,
+          track: "audio",
+          kind: "audio",
+          mediaId: id,
+          serverMediaId: data.media_id,
+          name: `✨ Đã khử ồn (${clip.name})`,
+          start: clip.start,
+          duration: clip.duration,
+          mediaOffset: clip.mediaOffset || 0,
+          volume: 1,
+        },
+      ]);
+      setStatusText("✅ Đã khử ồn & chèn bản âm thanh sạch xuống Track 5!");
     } catch (e) {
       setErrorMsg(e.message);
     } finally {
@@ -1601,6 +1655,24 @@ export default function App() {
                   </p>
                   <p className="text-[10px] text-slate-400">Viền phát sáng hiện đại cho video công nghệ &amp; review</p>
                 </button>
+                <div className="grid grid-cols-2 gap-1.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => handleAddTextClip("callout-box")}
+                    className="p-2.5 rounded-xl glass-card border text-left"
+                  >
+                    <p className="text-[11px] font-bold text-rose-400">⬜ Khung khoanh vùng</p>
+                    <p className="text-[9px] text-slate-400 mt-0.5">Nhấn mạnh nút bấm trên clip</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddTextClip("callout-arrow")}
+                    className="p-2.5 rounded-xl glass-card border text-left"
+                  >
+                    <p className="text-[11px] font-bold text-amber-300">➔ Mũi tên chỉ dẫn</p>
+                    <p className="text-[9px] text-slate-400 mt-0.5">Xoay &amp; kéo thả tự do</p>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1825,9 +1897,15 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT PANEL: Inspector (Color Grading, Transitions, Transform, Chroma-Key) */}
-        <aside className="col-span-3 border-l border-slate-800 bg-[#070d1d]/85 min-h-0 overflow-hidden">
-          <InspectorPanel clip={selectedClip} onUpdate={handleUpdateClip} />
+        {/* RIGHT PANEL: Inspector (Color Grading, Transitions, Transform, Chroma-Key, Keyframes, Denoise) */}
+        <aside className="col-span-3 border-l border-[#272b33] bg-[#181b20] min-h-0 overflow-hidden">
+          <InspectorPanel
+            clip={selectedClip}
+            playheadSec={playheadSec}
+            onUpdate={handleUpdateClip}
+            onDenoiseClip={handleDenoiseClip}
+            isDenoising={isBusyAI}
+          />
         </aside>
       </div>
 

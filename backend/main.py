@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from ffmpeg_engine import lossless_cut, probe_media, transcode_to_mp4
+from ffmpeg_engine import denoise_audio_track, lossless_cut, probe_media, transcode_to_mp4
 from license_engine import activate_license, deactivate_license, get_license_status
 from updater_engine import apply_git_update, check_for_updates, read_version_info
 
@@ -224,6 +224,23 @@ async def serve_media_file(media_id: str):
     if not target.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy file media.")
     return FileResponse(str(target))
+
+
+@app.post("/api/audio/denoise/{media_id}")
+async def audio_denoise_endpoint(media_id: str):
+    """Run FFmpeg FFT Denoise + Loudness Normalization on an uploaded media clip."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media trên server.")
+    out_id = f"clean_{uuid.uuid4().hex[:10]}.m4a"
+    out_path = WORKSPACE_MEDIA_DIR / out_id
+    try:
+        await asyncio.to_thread(denoise_audio_track, str(src), str(out_path))
+        meta = await asyncio.to_thread(probe_media, str(out_path))
+        return {"ok": True, "media_id": out_id, "url": f"/api/media/file/{out_id}", **meta}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/export/lossless-cut")

@@ -102,11 +102,23 @@ export const INTRO_TEMPLATES = [
 
 export const COLOR_PRESETS = [
   { id: "none", name: "Gốc (Original)", brightness: 100, contrast: 100, saturate: 100, hue: 0, sepia: 0 },
-  { id: "cinematic", name: "Điện ảnh (Teal & Orange)", brightness: 102, contrast: 118, saturate: 115, hue: -6, sepia: 12 },
-  { id: "broadcast", name: "Thời sự Sắc nét", brightness: 106, contrast: 112, saturate: 112, hue: 0, sepia: 0 },
-  { id: "golden", name: "Ấm áp Gala Vàng", brightness: 105, contrast: 110, saturate: 122, hue: -4, sepia: 22 },
-  { id: "cyber", name: "Cyber Neon", brightness: 98, contrast: 125, saturate: 138, hue: 12, sepia: 0 },
-  { id: "mono", name: "Đen trắng Nghệ thuật", brightness: 104, contrast: 124, saturate: 0, hue: 0, sepia: 0 },
+  { id: "cinematic", name: "Điện ảnh Teal & Orange", brightness: 102, contrast: 118, saturate: 115, hue: -6, sepia: 12 },
+  { id: "broadcast", name: "Thời sự 4K Sắc nét", brightness: 106, contrast: 112, saturate: 112, hue: 0, sepia: 0 },
+  { id: "golden", name: "Gala Vàng Ấm áp", brightness: 105, contrast: 110, saturate: 122, hue: -4, sepia: 22 },
+  { id: "cyber", name: "Cyber Neon 2026", brightness: 98, contrast: 125, saturate: 138, hue: 12, sepia: 0 },
+  { id: "mono", name: "Đen trắng Cổ điển", brightness: 104, contrast: 124, saturate: 0, hue: 0, sepia: 0 },
+  { id: "kodak", name: "Phim Kodak Ấm", brightness: 104, contrast: 114, saturate: 118, hue: -8, sepia: 18 },
+  { id: "fuji", name: "Phim Fuji Lạnh", brightness: 101, contrast: 112, saturate: 108, hue: 10, sepia: 4 },
+  { id: "golden-hour", name: "Nắng Chiều (Golden)", brightness: 108, contrast: 108, saturate: 126, hue: -10, sepia: 28 },
+  { id: "noir", name: "Đêm Đô Thị (Noir)", brightness: 90, contrast: 138, saturate: 65, hue: 14, sepia: 0 },
+  { id: "pastel", name: "Pastel Dịu Nhẹ", brightness: 112, contrast: 92, saturate: 88, hue: -4, sepia: 8 },
+  { id: "retro90", name: "Retro 1990s VHS", brightness: 98, contrast: 116, saturate: 90, hue: -12, sepia: 32 },
+  { id: "vlog", name: "Vlog Sáng Trong", brightness: 110, contrast: 106, saturate: 116, hue: 0, sepia: 0 },
+  { id: "hdr", name: "Tương phản Cao (HDR)", brightness: 102, contrast: 135, saturate: 130, hue: 0, sepia: 0 },
+  { id: "forest", name: "Xanh Rừng (Forest)", brightness: 96, contrast: 115, saturate: 112, hue: 22, sepia: 8 },
+  { id: "sunset", name: "Hoàng Hôn Đỏ", brightness: 102, contrast: 116, saturate: 132, hue: -18, sepia: 20 },
+  { id: "matte", name: "Khói Mờ (Matte Fade)", brightness: 108, contrast: 88, saturate: 82, hue: 0, sepia: 10 },
+  { id: "tech", name: "Sắc Nét Công Nghệ", brightness: 103, contrast: 120, saturate: 118, hue: 8, sepia: 0 },
 ];
 
 function easeOutCubic(t) {

@@ -347,6 +347,14 @@ export default function MultiTrackTimeline({
                             <span className="text-[10px] font-bold text-white truncate pointer-events-none">
                               {clip.name || clip.text || clip.kind}
                             </span>
+                            {/* Diamond Keyframe markers directly on clip bar */}
+                            {(clip.keyframes || []).map((kf, ki) => (
+                              <span
+                                key={ki}
+                                style={{ left: `${Math.max(4, Math.min(w - 8, kf.t * pxPerSec))}px` }}
+                                className="absolute bottom-1 w-2 h-2 bg-amber-300 rotate-45 border border-slate-950 pointer-events-none"
+                              />
+                            ))}
                             {/* Right Trim Handle */}
                             <div
                               onPointerDown={(e) => startDragClip(e, clip, "trim-right")}

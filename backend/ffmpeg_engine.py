@@ -134,3 +134,26 @@ def transcode_to_mp4(
         last_err = proc.stderr.decode("utf-8", errors="ignore")[-320:]
 
     raise RuntimeError(f"FFmpeg MP4 render thất bại: {last_err}")
+
+
+def denoise_audio_track(input_path: str, output_path: str) -> str:
+    """AI-grade FFmpeg FFT speech denoiser + loudness normalization (clean fan/mic noise)."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        input_path,
+        "-vn",
+        "-af",
+        "highpass=f=80,lowpass=f=12000,afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        output_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if proc.returncode != 0 or not os.path.exists(output_path):
+        err = proc.stderr.decode("utf-8", errors="ignore")[-300:]
+        raise RuntimeError(f"FFmpeg Khử ồn thất bại: {err}")
+    return output_path

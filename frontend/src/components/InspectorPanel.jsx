@@ -4,7 +4,7 @@ import { COLOR_PRESETS } from "../data/introTemplates";
 import { FILMORA_TRANSITIONS, SPEED_RAMP_PRESETS } from "../engine/timelineCompositor";
 
 // Authentic Filmora 14 4-Tab Right Inspector: Video | Âm thanh | Màu sắc | Tốc độ
-export default function InspectorPanel({ clip, onUpdate }) {
+export default function InspectorPanel({ clip, playheadSec = 0, onUpdate, onDenoiseClip, isDenoising = false }) {
   const [tab, setTab] = useState("video"); // "video" | "audio" | "color" | "speed"
 
   if (!clip) {
@@ -242,6 +242,53 @@ export default function InspectorPanel({ clip, onUpdate }) {
               )}
             </div>
 
+            {/* Filmora Diamond Keyframe Editor */}
+            <div className="space-y-2 pt-2 border-t border-[#272b33]">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase text-amber-300">◆ Keyframe Chuyển động ({(clip.keyframes || []).length})</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const localT = Number(Math.max(0, Math.min(clip.duration, playheadSec - clip.start)).toFixed(2));
+                    const kf = {
+                      t: localT,
+                      x: clip.x ?? 0.5,
+                      y: clip.y ?? 0.5,
+                      scale: clip.scale ?? 1,
+                      rotation: clip.rotation ?? 0,
+                      opacity: clip.opacity ?? 1,
+                    };
+                    const rest = (clip.keyframes || []).filter((k) => Math.abs(k.t - localT) > 0.12);
+                    onUpdate(clip.id, { keyframes: [...rest, kf].sort((a, b) => a.t - b.t) });
+                  }}
+                  className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/50 text-amber-200 hover:bg-amber-400/30 text-[10px] font-bold"
+                >
+                  + ◆ Thêm mốc
+                </button>
+              </div>
+              {(clip.keyframes || []).length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {clip.keyframes.map((k, idx) => (
+                    <span
+                      key={idx}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#121418] border border-amber-400/35 text-[10px] text-amber-200 tabular-nums"
+                    >
+                      ◆ {k.t}s
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onUpdate(clip.id, { keyframes: clip.keyframes.filter((_, i) => i !== idx) })
+                        }
+                        className="text-slate-500 hover:text-rose-400 font-bold"
+                      >
+                        ×
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+
             {/* AI Chroma Key */}
             {clip.track === "overlay" && (
               <div className="space-y-2 pt-2 border-t border-[#272b33]">
@@ -322,6 +369,16 @@ export default function InspectorPanel({ clip, onUpdate }) {
                 className="w-full accent-[#00d2b8] h-1"
               />
             </label>
+            {clip.serverMediaId && (
+              <button
+                type="button"
+                disabled={isDenoising}
+                onClick={() => onDenoiseClip?.(clip)}
+                className="w-full py-2 rounded-lg bg-[#00d2b8]/15 border border-[#00d2b8]/50 text-[#00d2b8] hover:bg-[#00d2b8]/25 font-bold text-xs transition disabled:opacity-50"
+              >
+                {isDenoising ? "Đang khử ồn AI (FFmpeg)..." : "✨ Khử ồn & Chuẩn hóa giọng nói (FFmpeg AI)"}
+              </button>
+            )}
             <p className="text-[10px] text-slate-500 leading-relaxed pt-2 border-t border-[#272b33]">
               Mẹo Filmora: Bật <b>Audio Ducking</b> trong tab Hiệu ứng để tự động hạ nhỏ nhạc nền xuống 28% mỗi khi giọng đọc AI hoặc thuyết minh vang lên.
             </p>

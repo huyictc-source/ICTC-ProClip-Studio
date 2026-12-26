@@ -93,13 +93,24 @@ function drawMediaFitted(ctx, mediaEl, x, y, w, h, fit = "contain") {
 export const FILMORA_TRANSITIONS = [
   { id: "none", name: "Cắt thẳng (Cut)", category: "Cơ bản" },
   { id: "fade", name: "Mờ dần (Cross Dissolve)", category: "Cơ bản" },
-  { id: "dip-black", name: "Chìm nền đen (Dip to Black)", category: "Điện ảnh" },
+  { id: "dip-black", name: "Chìm nền đen (Dip Black)", category: "Điện ảnh" },
   { id: "flash", name: "Chớp sáng (Flash White)", category: "Năng động" },
-  { id: "zoom", name: "Phóng to (Zoom In)", category: "Năng động" },
-  { id: "zoom-out", name: "Thu nhỏ (Zoom Out)", category: "Năng động" },
+  { id: "film-burn", name: "Cháy phim Vàng (Film Burn)", category: "Điện ảnh" },
+  { id: "blur-dissolve", name: "Mờ ống kính (Blur Fade)", category: "Điện ảnh" },
+  { id: "zoom", name: "Phóng to (Zoom In)", category: "Thu phóng" },
+  { id: "zoom-out", name: "Thu nhỏ (Zoom Out)", category: "Thu phóng" },
+  { id: "spin-in", name: "Xoay vào (Spin In)", category: "Năng động" },
   { id: "slide", name: "Trượt trái (Slide Left)", category: "Trượt" },
   { id: "slide-right", name: "Trượt phải (Slide Right)", category: "Trượt" },
-  { id: "wipe-left", name: "Quét ngang (Wipe Left)", category: "Quét" },
+  { id: "slide-up", name: "Trượt lên (Slide Up)", category: "Trượt" },
+  { id: "slide-down", name: "Trượt xuống (Slide Down)", category: "Trượt" },
+  { id: "whip-pan", name: "Quét nhanh (Whip Pan)", category: "Năng động" },
+  { id: "wipe-left", name: "Quét ngang Trái", category: "Quét" },
+  { id: "wipe-right", name: "Quét ngang Phải", category: "Quét" },
+  { id: "wipe-up", name: "Quét dọc Lên", category: "Quét" },
+  { id: "split-open", name: "Mở màn đôi (Split Open)", category: "Sân khấu" },
+  { id: "circle-iris", name: "Mở vòng tròn (Iris)", category: "Sân khấu" },
+  { id: "glitch-cut", name: "Nhiễu sóng (Glitch Cut)", category: "Công nghệ" },
 ];
 
 export const SPEED_RAMP_PRESETS = [
@@ -110,47 +121,120 @@ export const SPEED_RAMP_PRESETS = [
   { id: "flash-in", name: "Flash In (Tăng tốc đầu)", mult: (p) => (p < 0.3 ? 2.2 : 1.0) },
 ];
 
-function computeTransition(clip, localSec) {
+// Smooth Keyframe Interpolation for Filmora-style custom diamond keyframes on any clip
+export function evaluateKeyframes(clip, localSec) {
+  const base = {
+    x: clip.x ?? 0.5,
+    y: clip.y ?? 0.5,
+    scale: clip.scale ?? 1,
+    rotation: clip.rotation ?? 0,
+    opacity: clip.opacity ?? 1,
+  };
+  const kfs = clip.keyframes;
+  if (!kfs || kfs.length === 0) return base;
+  const sorted = [...kfs].sort((a, b) => a.t - b.t);
+  if (localSec <= sorted[0].t) return { ...base, ...sorted[0] };
+  if (localSec >= sorted[sorted.length - 1].t) return { ...base, ...sorted[sorted.length - 1] };
+
+  for (let i = 0; i < sorted.length - 1; i++) {
+    const a = sorted[i];
+    const b = sorted[i + 1];
+    if (localSec >= a.t && localSec <= b.t) {
+      const span = Math.max(0.001, b.t - a.t);
+      const raw = (localSec - a.t) / span;
+      // Smoothstep easing between keyframes
+      const p = raw * raw * (3 - 2 * raw);
+      return {
+        x: a.x + (b.x - a.x) * p,
+        y: a.y + (b.y - a.y) * p,
+        scale: a.scale + (b.scale - a.scale) * p,
+        rotation: a.rotation + (b.rotation - a.rotation) * p,
+        opacity: a.opacity + (b.opacity - a.opacity) * p,
+      };
+    }
+  }
+  return base;
+}
+
+function computeTransition(clip, localSec, baseOpacity = 1) {
   const dur = Math.max(0.2, clip.duration);
   const tr = clip.transition || "fade";
   const trDur = Math.min(0.65, dur * 0.25);
-  let alpha = clip.opacity ?? 1;
+  let alpha = baseOpacity;
   let scale = 1;
   let offsetX = 0;
-  let wipeFrac = 1;
+  let offsetY = 0;
+  let rotAdd = 0;
+  let extraBlur = 0;
+  let clipMode = null;
+  let clipFrac = 1;
   let flashAmt = 0;
+  let burnAmt = 0;
 
-  if (tr === "none") return { alpha, scale, offsetX, wipeFrac, flashAmt };
+  if (tr === "none") return { alpha, scale, offsetX, offsetY, rotAdd, extraBlur, clipMode, clipFrac, flashAmt, burnAmt };
 
   if (localSec < trDur) {
     const t = localSec / trDur;
-    if (tr === "fade" || tr === "dip-black") alpha *= t;
+    const ease = 1 - Math.pow(1 - t, 3);
+    if (tr === "fade" || tr === "dip-black") alpha *= ease;
     else if (tr === "flash") {
       alpha *= Math.min(1, t * 1.4);
       flashAmt = 1 - t;
+    } else if (tr === "film-burn") {
+      alpha *= ease;
+      burnAmt = Math.sin(t * Math.PI);
+    } else if (tr === "blur-dissolve") {
+      alpha *= ease;
+      extraBlur = (1 - ease) * 16;
     } else if (tr === "zoom") {
-      alpha *= t;
-      scale = 0.85 + t * 0.15;
+      alpha *= ease;
+      scale = 0.82 + ease * 0.18;
     } else if (tr === "zoom-out") {
-      alpha *= t;
-      scale = 1.2 - t * 0.2;
+      alpha *= ease;
+      scale = 1.24 - ease * 0.24;
+    } else if (tr === "spin-in") {
+      alpha *= ease;
+      scale = 0.65 + ease * 0.35;
+      rotAdd = (1 - ease) * -28;
     } else if (tr === "slide") {
-      alpha *= t;
-      offsetX = (1 - t) * 140;
+      alpha *= ease;
+      offsetX = (1 - ease) * 180;
     } else if (tr === "slide-right") {
-      alpha *= t;
-      offsetX = -(1 - t) * 140;
-    } else if (tr === "wipe-left") {
-      wipeFrac = t;
+      alpha *= ease;
+      offsetX = -(1 - ease) * 180;
+    } else if (tr === "slide-up") {
+      alpha *= ease;
+      offsetY = (1 - ease) * 140;
+    } else if (tr === "slide-down") {
+      alpha *= ease;
+      offsetY = -(1 - ease) * 140;
+    } else if (tr === "whip-pan") {
+      offsetX = (1 - ease) * 320;
+      extraBlur = (1 - ease) * 14;
+    } else if (tr === "wipe-left" || tr === "wipe-right" || tr === "wipe-up" || tr === "split-open" || tr === "circle-iris") {
+      clipMode = tr;
+      clipFrac = ease;
+    } else if (tr === "glitch-cut") {
+      offsetX = Math.sin(t * 50) * (1 - t) * 28;
+      alpha *= Math.min(1, t * 1.6);
     }
   } else if (localSec > dur - trDur) {
     const t = Math.max(0, (dur - localSec) / trDur);
-    if (tr === "fade" || tr === "dip-black" || tr === "zoom" || tr === "zoom-out" || tr === "slide" || tr === "slide-right") {
-      alpha *= t;
-    }
+    if (tr !== "none") alpha *= t;
   }
 
-  return { alpha, scale, offsetX, wipeFrac, flashAmt };
+  return { alpha, scale, offsetX, offsetY, rotAdd, extraBlur, clipMode, clipFrac, flashAmt, burnAmt };
+}
+
+function applyTransitionClip(ctx, mode, frac, width, height) {
+  if (!mode || frac >= 0.999) return;
+  ctx.beginPath();
+  if (mode === "wipe-left") ctx.rect(0, 0, width * frac, height);
+  else if (mode === "wipe-right") ctx.rect(width * (1 - frac), 0, width * frac, height);
+  else if (mode === "wipe-up") ctx.rect(0, height * (1 - frac), width, height * frac);
+  else if (mode === "split-open") ctx.rect((width * (1 - frac)) / 2, 0, width * frac, height);
+  else if (mode === "circle-iris") ctx.arc(width / 2, height / 2, Math.hypot(width, height) * 0.55 * frac, 0, Math.PI * 2);
+  ctx.clip();
 }
 
 function applyMaskClip(ctx, mask, bx, by, boxW, boxH, radius = 0) {
@@ -263,18 +347,70 @@ function drawGlobalStageFX(ctx, { width, height, playheadSec, totalDuration, sta
 }
 
 function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
-  const { alpha, scale } = computeTransition(clip, localSec);
+  const kf = evaluateKeyframes(clip, localSec);
+  const { alpha, scale } = computeTransition(clip, localSec, kf.opacity);
   const mot = computeMotionPreset(clip, localSec);
   const isPortrait = height > width;
-  const baseFont = clip.style === "sticker" ? (isPortrait ? 22 : 24) : isPortrait ? 34 : 44;
-  const fontSize = Math.round(baseFont * (clip.scale ?? 1) * scale * mot.scale);
-  const cx = (clip.x ?? 0.5) * width + mot.dx;
-  const cy = (clip.y ?? 0.18) * height + mot.dy;
-  const text = clip.text || "TIÊU ĐỀ MỚI";
-  const subtext = clip.subtext || "";
+  const cx = kf.x * width + mot.dx;
+  const cy = kf.y * height + mot.dy;
+  const finalScale = kf.scale * scale * mot.scale;
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  if (kf.rotation) {
+    ctx.translate(cx, cy);
+    ctx.rotate((kf.rotation * Math.PI) / 180);
+    ctx.translate(-cx, -cy);
+  }
+
+  // Tutorial Callout Shapes (Glowing Arrow & Highlight Focus Box)
+  if (clip.style === "callout-box") {
+    const bw = 260 * finalScale;
+    const bh = 130 * finalScale;
+    const bx = cx - bw / 2;
+    const by = cy - bh / 2;
+    ctx.strokeStyle = clip.accentColor || "#ef4444";
+    ctx.lineWidth = 4;
+    ctx.shadowColor = clip.accentColor || "#ef4444";
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, bw, bh, 14);
+    ctx.stroke();
+    recordHitBox(hitBoxes, clip.id, bx, by, bw, bh, width, height);
+    ctx.restore();
+    return;
+  }
+
+  if (clip.style === "callout-arrow") {
+    const len = 140 * finalScale;
+    const bx = cx - len / 2;
+    const by = cy - 28 * finalScale;
+    ctx.strokeStyle = clip.accentColor || "#fbbf24";
+    ctx.fillStyle = clip.accentColor || "#fbbf24";
+    ctx.lineWidth = 6 * finalScale;
+    ctx.lineCap = "round";
+    ctx.shadowColor = clip.accentColor || "#fbbf24";
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.moveTo(bx, cy);
+    ctx.lineTo(bx + len - 22 * finalScale, cy);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(bx + len, cy);
+    ctx.lineTo(bx + len - 28 * finalScale, cy - 16 * finalScale);
+    ctx.lineTo(bx + len - 28 * finalScale, cy + 16 * finalScale);
+    ctx.closePath();
+    ctx.fill();
+    recordHitBox(hitBoxes, clip.id, bx, by, len, 56 * finalScale, width, height);
+    ctx.restore();
+    return;
+  }
+
+  const baseFont = clip.style === "sticker" ? (isPortrait ? 22 : 24) : isPortrait ? 34 : 44;
+  const fontSize = Math.round(baseFont * finalScale);
+  const text = clip.text || "TIÊU ĐỀ MỚI";
+  const subtext = clip.subtext || "";
+
   ctx.font = `${clip.style === "sticker" ? "900" : "800"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
   const textW = Math.min(width * 0.86, ctx.measureText(text).width);
   const padX = clip.style === "sticker" ? 18 : 22;
@@ -283,12 +419,6 @@ function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
   const boxH = fontSize + (subtext ? 26 : 0) + padY * 2;
   const bx = cx - boxW / 2;
   const by = cy - boxH / 2;
-
-  if (clip.rotation) {
-    ctx.translate(cx, cy);
-    ctx.rotate((clip.rotation * Math.PI) / 180);
-    ctx.translate(-cx, -cy);
-  }
 
   if (clip.style === "capcut-hook") {
     // CapCut Viral Yellow Highlight Box Hook
@@ -499,17 +629,16 @@ export function compositeTimelineFrame(canvas, {
 
   for (const clip of mainClips) {
     const localSec = Math.max(0, playheadSec - clip.start);
-    const { alpha, scale, offsetX, wipeFrac, flashAmt } = computeTransition(clip, localSec);
+    const kf = evaluateKeyframes(clip, localSec);
+    const { alpha, scale, offsetX, offsetY, rotAdd, extraBlur, clipMode, clipFrac, flashAmt, burnAmt } =
+      computeTransition(clip, localSec, kf.opacity);
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
     ctx.globalCompositeOperation = clip.blendMode || "source-over";
-    ctx.filter = buildFilterString(clip.color);
+    const baseFilter = buildFilterString(clip.color);
+    ctx.filter = extraBlur > 0.2 ? `${baseFilter === "none" ? "" : `${baseFilter} `}blur(${extraBlur.toFixed(1)}px)` : baseFilter;
 
-    if (wipeFrac < 0.999) {
-      ctx.beginPath();
-      ctx.rect(0, 0, width * wipeFrac, height);
-      ctx.clip();
-    }
+    applyTransitionClip(ctx, clipMode, clipFrac, width, height);
 
     if (clip.kind === "intro") {
       const logoImg = clip.logoUrl ? logoImagesMap.get(clip.logoUrl) : null;
@@ -525,17 +654,18 @@ export function compositeTimelineFrame(canvas, {
       const el = mediaElementsMap.get(clip.mediaId);
       if (el && (el.readyState === undefined || el.readyState >= 2)) {
         const mot = computeMotionPreset(clip, localSec);
-        const sc = (clip.scale ?? 1) * scale * mot.scale;
+        const sc = kf.scale * scale * mot.scale;
         const boxW = width * sc;
         const boxH = height * sc;
-        const cx = (clip.x ?? 0.5) * width + offsetX + mot.dx;
-        const cy = (clip.y ?? 0.5) * height + mot.dy;
+        const cx = kf.x * width + offsetX + mot.dx;
+        const cy = kf.y * height + offsetY + mot.dy;
         const bx = cx - boxW / 2;
         const by = cy - boxH / 2;
 
         ctx.save();
         ctx.translate(cx, cy);
-        if (clip.rotation) ctx.rotate((clip.rotation * Math.PI) / 180);
+        const totalRot = (kf.rotation || 0) + rotAdd;
+        if (totalRot) ctx.rotate((totalRot * Math.PI) / 180);
         if (clip.flipH || clip.flipV) ctx.scale(clip.flipH ? -1 : 1, clip.flipV ? -1 : 1);
         ctx.translate(-cx, -cy);
         applyMaskClip(ctx, clip.mask || "none", bx, by, boxW, boxH, clip.borderRadius || 0);
@@ -548,6 +678,12 @@ export function compositeTimelineFrame(canvas, {
     if (flashAmt > 0.02) {
       ctx.filter = "none";
       ctx.fillStyle = `rgba(255,255,255,${(flashAmt * 0.75).toFixed(3)})`;
+      ctx.fillRect(0, 0, width, height);
+    }
+    if (burnAmt > 0.02) {
+      ctx.filter = "none";
+      ctx.globalCompositeOperation = "screen";
+      ctx.fillStyle = `rgba(251, 146, 60, ${(burnAmt * 0.65).toFixed(3)})`;
       ctx.fillRect(0, 0, width, height);
     }
     ctx.restore();
