@@ -1,5 +1,5 @@
 import React, { useRef } from "react";
-import { Copy, Film, Layers, Music, Scissors, Subtitles, Trash2, Type, ZoomIn, ZoomOut } from "lucide-react";
+import { Copy, Film, Flag, Layers, Music, Scissors, Snowflake, Subtitles, Trash2, Type, ZoomIn, ZoomOut } from "lucide-react";
 
 const TRACKS = [
   { id: "video", label: "T1 • Video & Intro", icon: Film, color: "from-cyan-500/35 to-blue-600/35 border-cyan-400/60" },
@@ -29,10 +29,14 @@ export default function MultiTrackTimeline({
   onMoveClip,
   onTrimClip,
   onSplitSelected,
+  onFreezeSelected,
+  onAddMarker,
+  markers = [],
   onDuplicateSelected,
   onDeleteSelected,
   onLosslessCutSelected,
   canLosslessCut,
+  canFreeze,
 }) {
   const scrollRef = useRef(null);
   const durationSpan = Math.max(20, Math.ceil(totalDuration + 6));
@@ -95,7 +99,24 @@ export default function MultiTrackTimeline({
             title="Cắt đôi clip tại vị trí Playhead (S)"
             className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-semibold disabled:opacity-35"
           >
-            <Scissors className="w-3.5 h-3.5" /> Cắt (Split)
+            <Scissors className="w-3.5 h-3.5" /> Cắt (S)
+          </button>
+          <button
+            type="button"
+            disabled={!canFreeze}
+            onClick={onFreezeSelected}
+            title="Đóng băng khung hình hiện tại thành ảnh tĩnh 3s (CapCut Freeze Frame)"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-sky-300 disabled:opacity-35"
+          >
+            <Snowflake className="w-3.5 h-3.5" /> Đóng băng
+          </button>
+          <button
+            type="button"
+            onClick={onAddMarker}
+            title="Đánh dấu nhịp Beat Marker tại Playhead (M)"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-300"
+          >
+            <Flag className="w-3.5 h-3.5" /> Nhịp (M)
           </button>
           <button
             type="button"
@@ -252,6 +273,17 @@ export default function MultiTrackTimeline({
                 </div>
               );
             })}
+
+            {/* Beat Markers on Timeline */}
+            {markers.map((mSec, idx) => (
+              <div
+                key={`${mSec}-${idx}`}
+                style={{ left: `${mSec * pxPerSec}px` }}
+                className="absolute top-0 bottom-0 w-px bg-cyan-400/55 pointer-events-none z-10"
+              >
+                <div className="w-2 h-2 -ml-[3.5px] bg-cyan-400 rotate-45 mt-1" />
+              </div>
+            ))}
 
             {/* Red/Gold Playhead Line */}
             <div

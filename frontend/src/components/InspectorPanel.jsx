@@ -209,6 +209,7 @@ export default function InspectorPanel({ clip, onUpdate }) {
               >
                 <option value="contain">Giữ nguyên toàn bộ (Contain)</option>
                 <option value="cover">Phủ kín khung (Cover)</option>
+                <option value="blur-fill">Nền mờ dọc CapCut (Blur Fill 9:16)</option>
               </select>
             </label>
           )}

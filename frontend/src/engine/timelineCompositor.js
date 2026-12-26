@@ -35,6 +35,36 @@ function drawMediaFitted(ctx, mediaEl, x, y, w, h, fit = "contain") {
   if (!mw || !mh) return;
   const mr = mw / mh;
   const br = w / h;
+
+  // CapCut signature Blur-Fill: zoomed blurred video background + crisp centered foreground (zero black bars on 9:16)
+  if (fit === "blur-fill") {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+    const prevFilter = ctx.filter && ctx.filter !== "none" ? `${ctx.filter} ` : "";
+    ctx.filter = `${prevFilter}blur(22px) brightness(68%)`;
+    let bw = w;
+    let bh = h;
+    let bx = x;
+    let by = y;
+    if (mr > br) {
+      bw = h * mr * 1.08;
+      bh = h * 1.08;
+      bx = x - (bw - w) / 2;
+      by = y - (bh - h) / 2;
+    } else {
+      bh = (w / mr) * 1.08;
+      bw = w * 1.08;
+      bx = x - (bw - w) / 2;
+      by = y - (bh - h) / 2;
+    }
+    ctx.drawImage(mediaEl, bx, by, bw, bh);
+    ctx.restore();
+    drawMediaFitted(ctx, mediaEl, x, y, w, h, "contain");
+    return;
+  }
+
   let dx = x;
   let dy = y;
   let dw = w;
@@ -154,6 +184,21 @@ function drawGlobalStageFX(ctx, { width, height, playheadSec, totalDuration, sta
     ctx.fillRect(0, 0, width * pct, 5);
   }
 
+  // 5. CapCut TikTok / Reels 9:16 Safe-Zone Guide (preview aid — only when enabled)
+  if (stageFX.safeZone && height > width) {
+    ctx.strokeStyle = "rgba(34, 211, 238, 0.45)";
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([8, 6]);
+    const topSafe = height * 0.11;
+    const botSafe = height * 0.78;
+    const rightSafe = width * 0.84;
+    ctx.strokeRect(18, topSafe, rightSafe - 18, botSafe - topSafe);
+    ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(34, 211, 238, 0.75)";
+    ctx.font = "700 11px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("VÙNG AN TOÀN TIKTOK / REELS", 26, topSafe + 18);
+  }
+
   ctx.restore();
 }
 
@@ -185,7 +230,27 @@ function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
     ctx.translate(-cx, -cy);
   }
 
-  if (clip.style === "sticker") {
+  if (clip.style === "capcut-hook") {
+    // CapCut Viral Yellow Highlight Box Hook
+    ctx.fillStyle = clip.accentColor || "#fbbf24";
+    ctx.shadowColor = "rgba(0,0,0,0.45)";
+    ctx.shadowBlur = 14;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 12);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+  } else if (clip.style === "capcut-neon") {
+    ctx.fillStyle = "rgba(4, 9, 22, 0.72)";
+    ctx.strokeStyle = clip.accentColor || "#22d3ee";
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = clip.accentColor || "#22d3ee";
+    ctx.shadowBlur = 22;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 14);
+    ctx.fill();
+    ctx.stroke();
+    ctx.shadowBlur = 0;
+  } else if (clip.style === "sticker") {
     const bgCol = clip.accentColor || "#ef4444";
     ctx.fillStyle = bgCol;
     ctx.shadowColor = bgCol;

@@ -87,7 +87,8 @@ export default function App() {
   // Project & NLE Timeline State
   const [aspectRatio, setAspectRatio] = useState("16:9");
   const [leftTab, setLeftTab] = useState("intro"); // "intro" | "media" | "text" | "fx" | "subtitles"
-  const [stageFX, setStageFX] = useState({ vignette: false, lightLeak: false, scanlines: false, progressBar: true });
+  const [stageFX, setStageFX] = useState({ vignette: false, lightLeak: false, scanlines: false, progressBar: true, safeZone: false });
+  const [beatMarkers, setBeatMarkers] = useState([]);
   const [audioDucking, setAudioDucking] = useState(true);
   const stageFXRef = useRef(stageFX);
   stageFXRef.current = stageFX;
@@ -596,6 +597,9 @@ export default function App() {
       if (e.code === "Space") {
         e.preventDefault();
         togglePlay();
+      } else if ((e.key === "m" || e.key === "M") && !e.ctrlKey) {
+        e.preventDefault();
+        handleAddMarker();
       } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey) {
         e.preventDefault();
         handleSplitSelected();
@@ -619,25 +623,95 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  // Add Text / Lower-Third to Track 3
+  // Add CapCut Beat Marker at current playhead (M)
+  const handleAddMarker = () => {
+    const t = Number(playheadRef.current.toFixed(2));
+    setBeatMarkers((prev) => (prev.includes(t) ? prev : [...prev, t].sort((a, b) => a - b)));
+    setStatusText(`🚩 Đã đánh dấu nhịp Beat tại ${t.toFixed(1)}s.`);
+  };
+
+  // CapCut Freeze Frame: snapshot current video frame at playhead into a 3s still image clip
+  const handleFreezeSelected = () => {
+    const target = clips.find((c) => c.id === selectedClipId);
+    if (!target?.mediaId || target.kind !== "video") return;
+    const vid = mediaElementsRef.current.get(target.mediaId);
+    if (!vid || !(vid instanceof HTMLVideoElement) || vid.readyState < 2) return;
+
+    const snap = document.createElement("canvas");
+    snap.width = vid.videoWidth || 1280;
+    snap.height = vid.videoHeight || 720;
+    snap.getContext("2d").drawImage(vid, 0, 0, snap.width, snap.height);
+    const dataUrl = snap.toDataURL("image/jpeg", 0.92);
+    const img = new Image();
+    img.src = dataUrl;
+    const freezeMediaId = `freeze-${Date.now()}`;
+    mediaElementsRef.current.set(freezeMediaId, img);
+
+    const t = Number(playheadRef.current.toFixed(2));
+    const freezeClip = {
+      id: `clip-freeze-${Date.now()}`,
+      track: target.track,
+      kind: "image",
+      mediaId: freezeMediaId,
+      name: `❄️ Đóng băng (${t.toFixed(1)}s)`,
+      start: t,
+      duration: 3.0,
+      scale: target.scale ?? 1,
+      opacity: target.opacity ?? 1,
+      x: target.x ?? 0.5,
+      y: target.y ?? 0.5,
+      fit: target.fit || "contain",
+      motion: "ken-burns-in",
+      transition: "none",
+    };
+    commitClips((prev) => [...prev, freezeClip]);
+    setSelectedClipId(freezeClip.id);
+    setStatusText(`❄️ Đã đóng băng khung hình 3.0s tại ${t.toFixed(1)}s!`);
+  };
+
+  // Add Text / Lower-Third / CapCut Viral Hook to Track 3
   const handleAddTextClip = (style) => {
+    const presets = {
+      title: { name: "Tiêu đề lớn", text: "TIÊU ĐỀ NỔI BẬT", subtext: "", color: "#ffffff", accentColor: "#22d3ee", y: 0.18 },
+      "lower-third": {
+        name: "Lower-Third HUD",
+        text: "ICTC PROCLIP STUDIO",
+        subtext: "Dựng phim chuyên nghiệp • 60FPS",
+        color: "#ffffff",
+        accentColor: "#22d3ee",
+        y: 0.78,
+      },
+      "capcut-hook": {
+        name: "CapCut Hook Vàng",
+        text: "BÍ QUYẾT DỰNG VIDEO TRIỆU VIEW!",
+        subtext: "",
+        color: "#020617",
+        accentColor: "#fbbf24",
+        y: 0.22,
+      },
+      "capcut-neon": {
+        name: "CapCut Neon Glow",
+        text: "CHUYÊN NGHIỆP TỪNG GIÂY",
+        subtext: "",
+        color: "#ffffff",
+        accentColor: "#22d3ee",
+        y: 0.24,
+      },
+    };
+    const p = presets[style] || presets.title;
     const clip = {
       id: `txt-${Date.now()}`,
       track: "text",
       kind: "text",
       style,
-      name: style === "lower-third" ? "Lower-Third HUD" : "Tiêu đề động",
-      text: style === "lower-third" ? "ICTC PROCLIP STUDIO" : "TIÊU ĐỀ NỔI BẬT",
-      subtext: style === "lower-third" ? "Trình dựng phim chuyên nghiệp • 60FPS" : "",
-      color: "#ffffff",
-      accentColor: "#22d3ee",
+      ...p,
       start: Number(playheadRef.current.toFixed(2)),
       duration: 4,
       x: 0.5,
-      y: style === "lower-third" ? 0.78 : 0.18,
       scale: 1,
       opacity: 1,
-      transition: "fade",
+      motion: style === "capcut-hook" ? "pulse" : "none",
+      transition: "zoom",
     };
     commitClips((prev) => [...prev, clip]);
     setSelectedClipId(clip.id);
@@ -1260,6 +1334,26 @@ export default function App() {
                   </p>
                   <p className="text-[10px] text-slate-400">Khung kính mờ kèm thanh nhấn cyan/vàng chuyên nghiệp</p>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddTextClip("capcut-hook")}
+                  className="w-full p-3 rounded-xl glass-card border text-left space-y-1"
+                >
+                  <p className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                    <Plus className="w-4 h-4 text-amber-400" /> CapCut Viral Hook (Nền vàng chữ đen)
+                  </p>
+                  <p className="text-[10px] text-slate-400">Mẫu tiêu đề câu mở đầu cực nổi cho TikTok / Reels / Shorts</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddTextClip("capcut-neon")}
+                  className="w-full p-3 rounded-xl glass-card border text-left space-y-1"
+                >
+                  <p className="text-xs font-bold text-cyan-300 flex items-center gap-1.5">
+                    <Plus className="w-4 h-4 text-cyan-400" /> CapCut Neon Cyber Glow
+                  </p>
+                  <p className="text-[10px] text-slate-400">Viền phát sáng hiện đại cho video công nghệ &amp; review</p>
+                </button>
               </div>
             )}
 
@@ -1269,6 +1363,7 @@ export default function App() {
                   <p className="font-bold text-cyan-300 uppercase text-[10px]">Hiệu ứng Điện ảnh Toàn khung (Filmora FX)</p>
                   {[
                     { k: "progressBar", label: "Thanh tiến trình (Progress Bar trên cùng)" },
+                    { k: "safeZone", label: "Khung vùng an toàn TikTok / Reels (9:16)" },
                     { k: "vignette", label: "Viền tối điện ảnh (Cinematic Vignette)" },
                     { k: "lightLeak", label: "Ánh sáng vàng chuyển động (Light Leak)" },
                     { k: "scanlines", label: "Lưới phát sóng (Broadcast Scanlines)" },
@@ -1527,10 +1622,14 @@ export default function App() {
         onMoveClip={handleMoveClip}
         onTrimClip={handleTrimClip}
         onSplitSelected={handleSplitSelected}
+        onFreezeSelected={handleFreezeSelected}
+        onAddMarker={handleAddMarker}
+        markers={beatMarkers}
         onDuplicateSelected={handleDuplicateSelected}
         onDeleteSelected={handleDeleteSelected}
         onLosslessCutSelected={handleLosslessCutSelected}
         canLosslessCut={canLosslessCut}
+        canFreeze={Boolean(selectedClip?.kind === "video" && selectedClip?.mediaId)}
       />
     </div>
   );
