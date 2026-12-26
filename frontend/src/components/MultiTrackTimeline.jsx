@@ -1,5 +1,25 @@
 import React, { useRef } from "react";
-import { Copy, Film, Flag, Layers, Music, Scissors, Snowflake, Subtitles, Trash2, Type, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  Copy,
+  Eye,
+  EyeOff,
+  Film,
+  Flag,
+  Layers,
+  Lock,
+  Magnet,
+  Music,
+  Scissors,
+  Snowflake,
+  Subtitles,
+  Trash2,
+  Type,
+  Unlock,
+  Volume2,
+  VolumeX,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 
 const TRACKS = [
   { id: "video", label: "T1 • Video & Intro", icon: Film, color: "from-cyan-500/35 to-blue-600/35 border-cyan-400/60" },
@@ -37,6 +57,10 @@ export default function MultiTrackTimeline({
   onLosslessCutSelected,
   canLosslessCut,
   canFreeze,
+  trackStates = {},
+  onToggleTrackState,
+  magneticSnap = true,
+  onToggleMagneticSnap,
 }) {
   const scrollRef = useRef(null);
   const durationSpan = Math.max(20, Math.ceil(totalDuration + 6));
@@ -52,6 +76,7 @@ export default function MultiTrackTimeline({
 
   const startDragClip = (e, clip, mode) => {
     e.stopPropagation();
+    if (trackStates[clip.track]?.locked) return;
     onSelectClip(clip.id);
     const startX = e.clientX;
     const origStart = clip.start;
@@ -61,7 +86,23 @@ export default function MultiTrackTimeline({
     const onMove = (ev) => {
       const dxSec = (ev.clientX - startX) / pxPerSec;
       if (mode === "move") {
-        onMoveClip(clip.id, Math.max(0, Number((origStart + dxSec).toFixed(2))));
+        let nextStart = Math.max(0, origStart + dxSec);
+        // Filmora/CapCut Magnetic Snap to Playhead or adjacent clip edges within 0.25s
+        if (magneticSnap) {
+          const snapPoints = [0, playheadSec];
+          for (const other of clips) {
+            if (other.id !== clip.id) {
+              snapPoints.push(other.start, other.start + other.duration);
+            }
+          }
+          for (const sp of snapPoints) {
+            if (Math.abs(nextStart - sp) < 0.25) {
+              nextStart = sp;
+              break;
+            }
+          }
+        }
+        onMoveClip(clip.id, Number(nextStart.toFixed(2)));
       } else if (mode === "trim-right") {
         onTrimClip(clip.id, origStart, Math.max(0.5, Number((origDur + dxSec).toFixed(2))), origOffset);
       } else if (mode === "trim-left") {
@@ -117,6 +158,18 @@ export default function MultiTrackTimeline({
             className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-amber-300"
           >
             <Flag className="w-3.5 h-3.5" /> Nhịp (M)
+          </button>
+          <button
+            type="button"
+            onClick={onToggleMagneticSnap}
+            title="Bật/tắt Hút nam châm (Magnetic Snap)"
+            className={`flex items-center gap-1 px-2 py-1 rounded-md border ${
+              magneticSnap
+                ? "bg-[#00d2b8]/15 border-[#00d2b8]/60 text-[#00d2b8]"
+                : "bg-slate-900 border-slate-700 text-slate-400"
+            }`}
+          >
+            <Magnet className="w-3.5 h-3.5" /> Snap
           </button>
           <button
             type="button"
@@ -180,20 +233,52 @@ export default function MultiTrackTimeline({
 
       {/* Multi-Track Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Track Labels Column */}
-        <div className="w-36 shrink-0 border-r border-slate-800 bg-[#080f21] flex flex-col">
-          <div className="h-6 border-b border-slate-800/80 px-2 flex items-center text-[10px] font-bold text-slate-500">
-            TRACKS (5)
+        {/* Filmora 14 Track Labels + Eye / Mute / Lock Controls */}
+        <div className="w-48 shrink-0 border-r border-[#272b33] bg-[#16191f] flex flex-col">
+          <div className="h-6 border-b border-[#272b33] px-2 flex items-center justify-between text-[10px] font-bold text-slate-500">
+            <span>TRACKS (5)</span>
+            <span className="text-[9px]">👁 🔊 🔒</span>
           </div>
           {TRACKS.map((tr) => {
             const Icon = tr.icon;
+            const st = trackStates[tr.id] || {};
             return (
               <div
                 key={tr.id}
-                className="flex-1 border-b border-slate-800/60 px-2 flex items-center gap-1.5 text-[10px] font-semibold text-slate-300 truncate"
+                className={`flex-1 border-b border-[#232730] px-2 flex items-center justify-between gap-1 text-[10px] font-semibold ${
+                  st.hidden ? "opacity-45" : "text-slate-300"
+                }`}
               >
-                <Icon className="w-3 h-3 text-cyan-400 shrink-0" />
-                <span className="truncate">{tr.label}</span>
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Icon className="w-3 h-3 text-[#00d2b8] shrink-0" />
+                  <span className="truncate">{tr.label}</span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onToggleTrackState?.(tr.id, "hidden")}
+                    title="Ẩn / Hiện Track"
+                    className={`p-0.5 rounded hover:bg-slate-800 ${st.hidden ? "text-rose-400" : "text-slate-400"}`}
+                  >
+                    {st.hidden ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleTrackState?.(tr.id, "muted")}
+                    title="Tắt / Bật âm Track"
+                    className={`p-0.5 rounded hover:bg-slate-800 ${st.muted ? "text-amber-400" : "text-slate-400"}`}
+                  >
+                    {st.muted ? <VolumeX className="w-3 h-3" /> : <Volume2 className="w-3 h-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onToggleTrackState?.(tr.id, "locked")}
+                    title="Khóa / Mở khóa Track"
+                    className={`p-0.5 rounded hover:bg-slate-800 ${st.locked ? "text-[#00d2b8]" : "text-slate-400"}`}
+                  >
+                    {st.locked ? <Lock className="w-3 h-3" /> : <Unlock className="w-3 h-3" />}
+                  </button>
+                </div>
               </div>
             );
           })}

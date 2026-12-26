@@ -30,10 +30,17 @@ import {
   Save,
   FolderInput,
   SlidersHorizontal,
+  Camera,
+  ChevronLeft,
+  ChevronRight,
+  Circle,
+  Shuffle,
 } from "lucide-react";
 import { INTRO_TEMPLATES } from "./data/introTemplates";
 import { ChromaKeyProcessor } from "./engine/chromaKeyWebGL";
-import { compositeTimelineFrame } from "./engine/timelineCompositor";
+import { compositeTimelineFrame, FILMORA_TRANSITIONS, SPEED_RAMP_PRESETS } from "./engine/timelineCompositor";
+import { BUILTIN_SFX, synthesizeSfxBlob } from "./utils/sfxGenerator";
+import ExportModal from "./components/ExportModal";
 import {
   autoAlignScriptToDuration,
   buildCuesFromWords,
@@ -90,6 +97,13 @@ export default function App() {
   const [stageFX, setStageFX] = useState({ vignette: false, lightLeak: false, scanlines: false, progressBar: true, safeZone: false });
   const [beatMarkers, setBeatMarkers] = useState([]);
   const [audioDucking, setAudioDucking] = useState(true);
+  const [trackStates, setTrackStates] = useState({}); // { [trackId]: { hidden, muted, locked } }
+  const [magneticSnap, setMagneticSnap] = useState(true);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [isScreenRec, setIsScreenRec] = useState(false);
+  const screenRecRef = useRef(null);
+  const trackStatesRef = useRef(trackStates);
+  trackStatesRef.current = trackStates;
   const stageFXRef = useRef(stageFX);
   stageFXRef.current = stageFX;
   const [mediaBin, setMediaBin] = useState([]); // [{ id, serverMediaId, name, type, url, duration, width, height, file }]
@@ -242,11 +256,13 @@ export default function App() {
         const inRange = tSec >= clip.start && tSec < clip.start + clip.duration;
         if (inRange) {
           activeIds.add(clip.mediaId);
-          const spd = Math.max(0.25, Math.min(4, clip.speed ?? 1));
+          const localSec = Math.max(0, tSec - clip.start);
+          const rampFn = SPEED_RAMP_PRESETS.find((r) => r.id === (clip.speedRamp || "normal"))?.mult || (() => 1);
+          const rampMult = rampFn(localSec / Math.max(0.2, clip.duration));
+          const spd = Math.max(0.25, Math.min(4, (clip.speed ?? 1) * rampMult));
           if (Math.abs((el.playbackRate || 1) - spd) > 0.02) el.playbackRate = spd;
 
-          const localSec = Math.max(0, tSec - clip.start);
-          const targetMediaTime = localSec * spd + (clip.mediaOffset || 0);
+          const targetMediaTime = localSec * (clip.speed ?? 1) + (clip.mediaOffset || 0);
           const drift = Math.abs((el.currentTime || 0) - targetMediaTime);
           if (forceSeek || drift > 0.25) {
             try {
@@ -254,7 +270,7 @@ export default function App() {
             } catch {}
           }
 
-          // Audio Fade-In / Fade-Out + Automatic Audio Ducking on non-voice BGM tracks
+          // Audio Fade-In / Fade-Out + Automatic Audio Ducking + Track Mute
           let fadeMult = 1;
           const fadeSec = clip.audioFade || 0;
           if (fadeSec > 0) {
@@ -264,8 +280,9 @@ export default function App() {
           }
           const isBgm = clip.track === "audio" && !String(clip.name || "").includes("Giọng AI");
           const duckMult = hasVoiceActive && isBgm ? 0.28 : 1;
+          const trackMuted = Boolean(trackStatesRef.current[clip.track]?.muted);
 
-          el.volume = muted ? 0 : Math.max(0, Math.min(1, (clip.volume ?? 1) * volume * fadeMult * duckMult));
+          el.volume = muted || trackMuted ? 0 : Math.max(0, Math.min(1, (clip.volume ?? 1) * volume * fadeMult * duckMult));
           if (playing) {
             if (el.paused) el.play().catch(() => {});
           } else if (!el.paused) {
@@ -287,8 +304,8 @@ export default function App() {
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return undefined;
-    canvas.width = aspectRatio === "9:16" ? 720 : 1280;
-    canvas.height = aspectRatio === "9:16" ? 1280 : 720;
+    canvas.width = aspectRatio === "9:16" ? 720 : aspectRatio === "1:1" ? 960 : 1280;
+    canvas.height = aspectRatio === "9:16" ? 1280 : aspectRatio === "1:1" ? 960 : 720;
     if (!chromaKeyRef.current) chromaKeyRef.current = new ChromaKeyProcessor();
 
     let rafId = 0;
@@ -337,6 +354,7 @@ export default function App() {
         subtitleCues: subtitleCuesRef.current,
         subConfig: subConfigRef.current,
         stageFX: stageFXRef.current,
+        trackStates: trackStatesRef.current,
         hitBoxes: hitBoxesRef.current,
       });
     };
@@ -524,6 +542,82 @@ export default function App() {
     commitClips((prev) => [...prev, clip]);
     setSelectedClipId(clip.id);
     setStatusText(`Đã chèn ${item.name} vào ${track.toUpperCase()}.`);
+  };
+
+  // Filmora 14 Built-in Screen Recorder (captures PC screen directly into Media Bin & Track 1!)
+  const handleToggleScreenRecord = async () => {
+    if (isScreenRec && screenRecRef.current) {
+      screenRecRef.current.stop();
+      setIsScreenRec(false);
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
+      const chunks = [];
+      const rec = new MediaRecorder(stream, {
+        mimeType: MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus") ? "video/webm;codecs=vp9,opus" : "video/webm",
+      });
+      rec.ondataavailable = (ev) => {
+        if (ev.data?.size > 0) chunks.push(ev.data);
+      };
+      rec.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(chunks, { type: "video/webm" });
+        const file = new File([blob], `ScreenRec_${Date.now()}.webm`, { type: "video/webm" });
+        handleUploadMedia({ target: { files: [file], value: "" } });
+        setIsScreenRec(false);
+        setStatusText("✅ Đã lưu bản quay màn hình vào Kho Media & Track 1!");
+      };
+      screenRecRef.current = rec;
+      rec.start(250);
+      setIsScreenRec(true);
+      setStatusText("🔴 Đang quay màn hình PC... Nhấn Dừng quay khi hoàn tất.");
+    } catch {
+      setStatusText("Đã hủy quay màn hình.");
+    }
+  };
+
+  // Insert built-in Royalty-Free SFX onto Track 5 at Playhead
+  const handleAddBuiltinSfx = (sfxId) => {
+    const { blob, meta } = synthesizeSfxBlob(sfxId);
+    const url = URL.createObjectURL(blob);
+    const id = `sfx-${Date.now()}`;
+    const audioEl = new Audio(url);
+    audioEl.preload = "auto";
+    mediaElementsRef.current.set(id, audioEl);
+    const clip = {
+      id: `aud-${Date.now()}`,
+      track: "audio",
+      kind: "audio",
+      mediaId: id,
+      name: `🔊 ${meta.name}`,
+      start: Number(playheadRef.current.toFixed(2)),
+      duration: meta.duration,
+      mediaOffset: 0,
+      volume: 0.85,
+    };
+    commitClips((prev) => [...prev, clip]);
+    setSelectedClipId(clip.id);
+    audioEl.play().catch(() => {});
+    setStatusText(`✅ Đã chèn hiệu ứng âm thanh "${meta.name}" vào Track 5.`);
+  };
+
+  // Filmora 14 Camera Snapshot (saves crisp PNG of current Preview frame)
+  const handleSnapshotPng = () => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const a = document.createElement("a");
+    a.href = c.toDataURL("image/png");
+    a.download = `ICTC_Snapshot_${Date.now()}.png`;
+    a.click();
+    setStatusText("📷 Đã chụp ảnh khung hình PNG thành công!");
+  };
+
+  const handleToggleTrackState = (trackId, prop) => {
+    setTrackStates((prev) => ({
+      ...prev,
+      [trackId]: { ...(prev[trackId] || {}), [prop]: !prev[trackId]?.[prop] },
+    }));
   };
 
   // Add Filmora Sticker / Badge to Track 3
@@ -1085,8 +1179,33 @@ export default function App() {
         isCheckingUpdate={isCheckingUpdate}
       />
 
-      {/* TOP PRO NLE HEADER */}
-      <header className="h-13 py-2 shrink-0 border-b border-cyan-500/20 bg-[#081024]/85 backdrop-blur-xl px-4 flex items-center justify-between gap-3 z-40">
+      <ExportModal
+        open={showExportModal}
+        onClose={() => setShowExportModal(false)}
+        aspectRatio={aspectRatio}
+        totalDuration={totalDuration}
+        isExporting={isExporting}
+        exportStatus={exportStatus}
+        onExportMp4={async () => {
+          await handleExportProject(true);
+          setShowExportModal(false);
+        }}
+        onExportWebm={async () => {
+          await handleExportProject(false);
+          setShowExportModal(false);
+        }}
+        onExportSrt={() => {
+          const blob = new Blob([exportCuesToSrt(subtitleCues)], { type: "text/plain;charset=utf-8" });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = `ICTC_Subtitles_${Date.now()}.srt`;
+          a.click();
+        }}
+        hasSubtitles={subtitleCues.length > 0}
+      />
+
+      {/* TOP FILMORA 14 PRO HEADER */}
+      <header className="h-12 shrink-0 border-b border-[#272b33] bg-[#14171c] px-4 flex items-center justify-between gap-3 z-40">
         <div className="flex items-center gap-2.5">
           <div className="w-8 h-8 rounded-lg gold-glow-btn flex items-center justify-center text-slate-950 font-black text-xs">
             ICTC
@@ -1120,10 +1239,19 @@ export default function App() {
               type="button"
               onClick={() => setAspectRatio("9:16")}
               className={`flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold ${
-                aspectRatio === "9:16" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:text-white"
+                aspectRatio === "9:16" ? "bg-[#00d2b8] text-slate-950" : "text-slate-400 hover:text-white"
               }`}
             >
               <Smartphone className="w-3.5 h-3.5" /> 9:16
+            </button>
+            <button
+              type="button"
+              onClick={() => setAspectRatio("1:1")}
+              className={`px-2 py-1 rounded-md font-semibold ${
+                aspectRatio === "1:1" ? "bg-[#00d2b8] text-slate-950" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              1:1
             </button>
           </div>
 
@@ -1186,11 +1314,11 @@ export default function App() {
           <button
             type="button"
             disabled={isExporting}
-            onClick={() => handleExportProject(true)}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg gold-glow-btn text-slate-950 text-xs font-black hover:brightness-110 disabled:opacity-50"
+            onClick={() => setShowExportModal(true)}
+            className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg f14-teal-btn text-xs font-black disabled:opacity-50"
           >
             {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Video className="w-3.5 h-3.5" />}
-            Xuất MP4 (FFmpeg)
+            Xuất Video
           </button>
 
           <TopStatusBar
@@ -1210,15 +1338,16 @@ export default function App() {
 
       {/* MIDDLE 3-ZONE WORKSPACE */}
       <div className="flex-1 grid grid-cols-12 min-h-0">
-        {/* LEFT PANEL: Library (Intro / Media / Text / AI Subtitles) */}
-        <aside className="col-span-3 border-r border-slate-800 bg-[#070d1d]/85 flex flex-col min-h-0">
-          <div className="grid grid-cols-5 border-b border-slate-800 bg-slate-950/70 text-[10px] font-bold">
+        {/* LEFT PANEL: Filmora 14 6-Category Resource Library */}
+        <aside className="col-span-3 border-r border-[#272b33] bg-[#181b20] flex flex-col min-h-0">
+          <div className="grid grid-cols-6 border-b border-[#272b33] bg-[#14171c] text-[9px] font-bold">
             {[
               { id: "intro", label: "Intro", icon: Sparkles },
               { id: "media", label: "Media", icon: FolderOpen },
-              { id: "text", label: "Chữ", icon: Type },
-              { id: "fx", label: "FX/Tem", icon: SlidersHorizontal },
-              { id: "subtitles", label: "Phụ đề", icon: Subtitles },
+              { id: "audio", label: "Âm thanh", icon: Music },
+              { id: "text", label: "Tiêu đề", icon: Type },
+              { id: "transitions", label: "Chuyển", icon: Shuffle },
+              { id: "fx", label: "FX / Sub", icon: SlidersHorizontal },
             ].map((t) => {
               const Icon = t.icon;
               const act = leftTab === t.id;
@@ -1227,12 +1356,12 @@ export default function App() {
                   key={t.id}
                   type="button"
                   onClick={() => setLeftTab(t.id)}
-                  className={`py-2.5 flex flex-col items-center gap-1 border-b-2 transition ${
-                    act ? "border-cyan-400 text-cyan-300 bg-cyan-500/10" : "border-transparent text-slate-400 hover:text-white"
+                  className={`py-2 flex flex-col items-center gap-0.5 border-b-2 transition ${
+                    act ? "border-[#00d2b8] text-[#00d2b8] bg-[#1d232b]" : "border-transparent text-slate-400 hover:text-white"
                   }`}
                 >
                   <Icon className="w-3.5 h-3.5" />
-                  <span>{t.label}</span>
+                  <span className="truncate">{t.label}</span>
                 </button>
               );
             })}
@@ -1242,19 +1371,34 @@ export default function App() {
             {leftTab === "intro" && <IntroLibraryPanel onInsertIntro={handleInsertIntro} />}
 
             {leftTab === "media" && (
-              <div className="space-y-3">
-                <label className="flex flex-col items-center justify-center gap-1.5 border border-dashed border-cyan-500/45 rounded-xl p-3.5 bg-slate-950/70 hover:border-cyan-400 cursor-pointer text-center">
-                  <Upload className="w-5 h-5 text-cyan-300" />
-                  <span className="text-xs font-bold text-cyan-200">Tải Video / Clip màn hình / MC / Nhạc</span>
-                  <span className="text-[10px] text-slate-400">.mp4, .webm, .mov, .png, .jpg, .mp3, .wav</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept="video/*,image/*,audio/*"
-                    onChange={handleUploadMedia}
-                    className="hidden"
-                  />
-                </label>
+              <div className="space-y-2.5">
+                <div className="grid grid-cols-2 gap-1.5">
+                  <label className="flex flex-col items-center justify-center gap-1 border border-dashed border-[#00d2b8]/50 rounded-xl p-2.5 bg-[#121418] hover:border-[#00d2b8] cursor-pointer text-center">
+                    <Upload className="w-4 h-4 text-[#00d2b8]" />
+                    <span className="text-[11px] font-bold text-white">Nhập Media</span>
+                    <span className="text-[9px] text-slate-400">Video • Ảnh • MC • MP3</span>
+                    <input
+                      type="file"
+                      multiple
+                      accept="video/*,image/*,audio/*"
+                      onChange={handleUploadMedia}
+                      className="hidden"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={handleToggleScreenRecord}
+                    className={`flex flex-col items-center justify-center gap-1 rounded-xl p-2.5 border text-center transition ${
+                      isScreenRec
+                        ? "bg-rose-600/25 border-rose-400 text-rose-200 animate-pulse"
+                        : "bg-[#121418] border-[#2d323c] hover:border-rose-400/60 text-slate-200"
+                    }`}
+                  >
+                    <Circle className={`w-4 h-4 ${isScreenRec ? "fill-rose-500 text-rose-500" : "text-rose-400"}`} />
+                    <span className="text-[11px] font-bold">{isScreenRec ? "Dừng Quay" : "Quay Màn Hình"}</span>
+                    <span className="text-[9px] text-slate-400">Ghi thẳng vào Timeline</span>
+                  </button>
+                </div>
 
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
                   <span>Kho Media ({mediaBin.length})</span>
@@ -1307,6 +1451,109 @@ export default function App() {
                       </div>
                     </div>
                   ))}
+                </div>
+              </div>
+            )}
+
+            {leftTab === "audio" && (
+              <div className="space-y-3">
+                {/* Edge-TTS AI Voiceover */}
+                <div className="rounded-xl bg-[#121418] border border-[#2d323c] p-2.5 space-y-2 text-[11px]">
+                  <span className="font-bold text-[#00d2b8] flex items-center gap-1.5">
+                    <Mic className="w-3.5 h-3.5" /> Lồng tiếng AI Edge-TTS + Phụ đề tự khớp
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={ttsScript}
+                    onChange={(e) => setTtsScript(e.target.value)}
+                    className="w-full rounded-lg bg-[#181b20] border border-[#2d323c] p-2 text-xs text-white focus:border-[#00d2b8] outline-none"
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={ttsVoice}
+                      onChange={(e) => setTtsVoice(e.target.value)}
+                      className="rounded bg-[#181b20] border border-[#2d323c] px-2 py-1 text-xs text-white"
+                    >
+                      <option value="vi-VN-NamMinhNeural">Nam Minh (Nam)</option>
+                      <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
+                    </select>
+                    <select
+                      value={ttsRate}
+                      onChange={(e) => setTtsRate(e.target.value)}
+                      className="rounded bg-[#181b20] border border-[#2d323c] px-2 py-1 text-xs text-white"
+                    >
+                      <option value="-10%">Chậm (-10%)</option>
+                      <option value="+0%">Chuẩn (0%)</option>
+                      <option value="+10%">Nhanh (+10%)</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isBusyAI}
+                    onClick={handleGenerateTTS}
+                    className="w-full py-1.5 rounded-lg f14-teal-btn font-black text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    {isBusyAI ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
+                    Tạo giọng đọc &amp; Phụ đề vào Timeline
+                  </button>
+                </div>
+
+                {/* Built-in Royalty-Free SFX & BGM Library */}
+                <div className="space-y-1.5">
+                  <p className="text-[10px] font-bold uppercase text-amber-300">Thư viện Hiệu ứng Âm thanh (SFX Miễn phí)</p>
+                  {BUILTIN_SFX.map((s) => (
+                    <div
+                      key={s.id}
+                      className="rounded-lg bg-[#121418] border border-[#272b33] px-2.5 py-2 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-white truncate">{s.name}</p>
+                        <p className="text-[10px] text-slate-400">
+                          {s.category} • {s.duration}s
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAddBuiltinSfx(s.id)}
+                        className="shrink-0 px-2 py-1 rounded bg-[#00d2b8]/15 border border-[#00d2b8]/45 text-[#00d2b8] hover:bg-[#00d2b8]/25 text-[10px] font-bold"
+                      >
+                        + Track 5
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {leftTab === "transitions" && (
+              <div className="space-y-2.5 text-[11px]">
+                <p className="text-slate-400">
+                  Chọn 1 clip trên Timeline rồi bấm vào hiệu ứng chuyển cảnh bên dưới để áp dụng ngay:
+                </p>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {FILMORA_TRANSITIONS.map((tr) => {
+                    const active = selectedClip?.transition === tr.id;
+                    return (
+                      <button
+                        key={tr.id}
+                        type="button"
+                        disabled={!selectedClip}
+                        onClick={() => {
+                          if (!selectedClip) return;
+                          handleUpdateClip(selectedClip.id, { transition: tr.id });
+                          setStatusText(`✅ Đã áp dụng chuyển cảnh "${tr.name}".`);
+                        }}
+                        className={`p-2.5 rounded-lg border text-left transition disabled:opacity-40 ${
+                          active
+                            ? "border-[#00d2b8] bg-[#00d2b8]/15 text-white"
+                            : "border-[#2b303b] bg-[#121418] hover:border-[#00d2b8]/50 text-slate-200"
+                        }`}
+                      >
+                        <p className="text-[11px] font-bold truncate">{tr.name}</p>
+                        <p className="text-[9px] text-slate-400 mt-0.5">{tr.category}</p>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1413,58 +1660,6 @@ export default function App() {
                   </div>
                 </div>
 
-                <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-2 text-[10px] text-slate-400 space-y-0.5">
-                  <p className="font-bold text-slate-300">Phím tắt nhanh (Filmora Style):</p>
-                  <p>• <b>Space</b>: Phát / Tạm dừng • <b>S</b>: Cắt đôi clip</p>
-                  <p>• <b>Delete</b>: Xóa clip • <b>← / →</b>: Tua ±1 giây</p>
-                  <p>• <b>Ctrl+Z / Ctrl+Y</b>: Hoàn tác / Làm lại</p>
-                </div>
-              </div>
-            )}
-
-            {leftTab === "subtitles" && (
-              <div className="space-y-3">
-                {/* Edge-TTS AI Voiceover + Auto Subtitles */}
-                <div className="rounded-xl bg-slate-950/75 border border-cyan-500/25 p-2.5 space-y-2 text-[11px]">
-                  <span className="font-bold text-cyan-300 flex items-center gap-1.5">
-                    <Mic className="w-3.5 h-3.5" /> Lồng tiếng AI Edge-TTS + Phụ đề tự khớp
-                  </span>
-                  <textarea
-                    rows={3}
-                    value={ttsScript}
-                    onChange={(e) => setTtsScript(e.target.value)}
-                    className="w-full rounded-lg bg-slate-900 border border-slate-700 p-2 text-xs text-white focus:border-cyan-400 outline-none"
-                  />
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <select
-                      value={ttsVoice}
-                      onChange={(e) => setTtsVoice(e.target.value)}
-                      className="rounded bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-white"
-                    >
-                      <option value="vi-VN-NamMinhNeural">Nam Minh (Nam)</option>
-                      <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
-                    </select>
-                    <select
-                      value={ttsRate}
-                      onChange={(e) => setTtsRate(e.target.value)}
-                      className="rounded bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-white"
-                    >
-                      <option value="-10%">Chậm (-10%)</option>
-                      <option value="+0%">Chuẩn (0%)</option>
-                      <option value="+10%">Nhanh (+10%)</option>
-                    </select>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isBusyAI}
-                    onClick={handleGenerateTTS}
-                    className="w-full py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
-                  >
-                    {isBusyAI ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
-                    Tạo giọng đọc &amp; Phụ đề vào Timeline
-                  </button>
-                </div>
-
                 <SubtitleEditorPanel
                   subtitleSource="custom"
                   onSourceChange={() => {}}
@@ -1537,34 +1732,62 @@ export default function App() {
             <canvas
               ref={canvasRef}
               onPointerDown={handleCanvasPointerDown}
-              className="max-w-full max-h-full rounded-lg shadow-2xl border border-slate-800 cursor-grab active:cursor-grabbing"
-              style={{ aspectRatio: aspectRatio === "9:16" ? "9 / 16" : "16 / 9" }}
+              className="max-w-full max-h-full rounded-lg shadow-2xl border border-[#2b303b] cursor-grab active:cursor-grabbing"
+              style={{ aspectRatio: aspectRatio === "9:16" ? "9 / 16" : aspectRatio === "1:1" ? "1 / 1" : "16 / 9" }}
             />
           </div>
 
-          {/* Compact Preview Transport Bar */}
-          <div className="shrink-0 glass-bar rounded-xl px-3 py-1.5 flex items-center justify-between gap-3 text-xs">
-            <div className="flex items-center gap-2">
+          {/* Filmora 14 Player Transport Bar (Frame Step, Timecode HH:MM:SS:FF, Snapshot PNG, Fullscreen) */}
+          <div className="shrink-0 glass-bar rounded-xl px-3 py-1.5 flex items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => handleSeek(playheadRef.current - 1 / 30)}
+                title="Lùi 1 khung hình (-1f)"
+                className="p-1.5 rounded bg-[#14171c] hover:bg-slate-800 text-slate-300"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
               <button
                 type="button"
                 onClick={togglePlay}
-                className="w-8 h-8 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 flex items-center justify-center shadow"
+                className="w-8 h-8 rounded-full f14-teal-btn flex items-center justify-center shadow"
               >
                 {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
               </button>
               <button
                 type="button"
+                onClick={() => handleSeek(playheadRef.current + 1 / 30)}
+                title="Tiến 1 khung hình (+1f)"
+                className="p-1.5 rounded bg-[#14171c] hover:bg-slate-800 text-slate-300"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+              <button
+                type="button"
                 onClick={() => handleSeek(0)}
                 title="Về đầu Timeline"
-                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300"
+                className="p-1.5 rounded bg-[#14171c] hover:bg-slate-800 text-slate-300"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
-              <span className="text-[11px] text-slate-300 truncate max-w-[240px]">{statusText}</span>
+              <span className="ml-1 font-mono text-[11px] font-bold text-[#00d2b8] tabular-nums">
+                {String(Math.floor(playheadSec / 60)).padStart(2, "0")}:
+                {String(Math.floor(playheadSec % 60)).padStart(2, "0")}:
+                {String(Math.floor((playheadSec % 1) * 30)).padStart(2, "0")}
+              </span>
             </div>
 
             <div className="flex items-center gap-2">
-              <button type="button" onClick={() => setMuted((m) => !m)} className="text-slate-300 hover:text-cyan-300">
+              <button
+                type="button"
+                onClick={handleSnapshotPng}
+                title="Chụp ảnh khung hình PNG (Filmora Snapshot)"
+                className="p-1.5 rounded-lg bg-[#14171c] hover:bg-slate-800 text-slate-200 hover:text-[#00d2b8]"
+              >
+                <Camera className="w-3.5 h-3.5" />
+              </button>
+              <button type="button" onClick={() => setMuted((m) => !m)} className="text-slate-300 hover:text-[#00d2b8]">
                 {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
               </button>
               <input
@@ -1574,12 +1797,12 @@ export default function App() {
                 step="0.05"
                 value={muted ? 0 : volume}
                 onChange={(e) => setVolume(parseFloat(e.target.value))}
-                className="w-16 accent-cyan-400 h-1"
+                className="w-16 accent-[#00d2b8] h-1"
               />
               <button
                 type="button"
                 onClick={() => stageRef.current?.requestFullscreen?.().catch(() => {})}
-                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300"
+                className="p-1.5 rounded-lg bg-[#14171c] hover:bg-slate-800 text-slate-300"
               >
                 <Maximize2 className="w-3.5 h-3.5" />
               </button>
@@ -1630,6 +1853,10 @@ export default function App() {
         onLosslessCutSelected={handleLosslessCutSelected}
         canLosslessCut={canLosslessCut}
         canFreeze={Boolean(selectedClip?.kind === "video" && selectedClip?.mediaId)}
+        trackStates={trackStates}
+        onToggleTrackState={handleToggleTrackState}
+        magneticSnap={magneticSnap}
+        onToggleMagneticSnap={() => setMagneticSnap((v) => !v)}
       />
     </div>
   );

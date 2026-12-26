@@ -90,32 +90,92 @@ function drawMediaFitted(ctx, mediaEl, x, y, w, h, fit = "contain") {
   ctx.drawImage(mediaEl, dx, dy, dw, dh);
 }
 
+export const FILMORA_TRANSITIONS = [
+  { id: "none", name: "Cắt thẳng (Cut)", category: "Cơ bản" },
+  { id: "fade", name: "Mờ dần (Cross Dissolve)", category: "Cơ bản" },
+  { id: "dip-black", name: "Chìm nền đen (Dip to Black)", category: "Điện ảnh" },
+  { id: "flash", name: "Chớp sáng (Flash White)", category: "Năng động" },
+  { id: "zoom", name: "Phóng to (Zoom In)", category: "Năng động" },
+  { id: "zoom-out", name: "Thu nhỏ (Zoom Out)", category: "Năng động" },
+  { id: "slide", name: "Trượt trái (Slide Left)", category: "Trượt" },
+  { id: "slide-right", name: "Trượt phải (Slide Right)", category: "Trượt" },
+  { id: "wipe-left", name: "Quét ngang (Wipe Left)", category: "Quét" },
+];
+
+export const SPEED_RAMP_PRESETS = [
+  { id: "normal", name: "Đều (Uniform)", mult: () => 1 },
+  { id: "montage", name: "Montage (Nhanh đầu • Chậm giữa)", mult: (p) => (p < 0.25 || p > 0.75 ? 1.8 : 0.65) },
+  { id: "hero", name: "Hero Moment (Chậm kịch tính)", mult: (p) => (p > 0.3 && p < 0.7 ? 0.45 : 1.5) },
+  { id: "bullet", name: "Bullet Time (Rất chậm giữa)", mult: (p) => (p > 0.35 && p < 0.65 ? 0.35 : 1.9) },
+  { id: "flash-in", name: "Flash In (Tăng tốc đầu)", mult: (p) => (p < 0.3 ? 2.2 : 1.0) },
+];
+
 function computeTransition(clip, localSec) {
   const dur = Math.max(0.2, clip.duration);
   const tr = clip.transition || "fade";
-  const trDur = Math.min(0.6, dur * 0.25);
+  const trDur = Math.min(0.65, dur * 0.25);
   let alpha = clip.opacity ?? 1;
   let scale = 1;
   let offsetX = 0;
+  let wipeFrac = 1;
+  let flashAmt = 0;
 
-  if (tr === "none") return { alpha, scale, offsetX };
+  if (tr === "none") return { alpha, scale, offsetX, wipeFrac, flashAmt };
 
   if (localSec < trDur) {
     const t = localSec / trDur;
-    if (tr === "fade") alpha *= t;
-    else if (tr === "zoom") {
+    if (tr === "fade" || tr === "dip-black") alpha *= t;
+    else if (tr === "flash") {
+      alpha *= Math.min(1, t * 1.4);
+      flashAmt = 1 - t;
+    } else if (tr === "zoom") {
       alpha *= t;
-      scale = 0.88 + t * 0.12;
+      scale = 0.85 + t * 0.15;
+    } else if (tr === "zoom-out") {
+      alpha *= t;
+      scale = 1.2 - t * 0.2;
     } else if (tr === "slide") {
       alpha *= t;
-      offsetX = (1 - t) * 80;
+      offsetX = (1 - t) * 140;
+    } else if (tr === "slide-right") {
+      alpha *= t;
+      offsetX = -(1 - t) * 140;
+    } else if (tr === "wipe-left") {
+      wipeFrac = t;
     }
   } else if (localSec > dur - trDur) {
     const t = Math.max(0, (dur - localSec) / trDur);
-    if (tr === "fade" || tr === "zoom" || tr === "slide") alpha *= t;
+    if (tr === "fade" || tr === "dip-black" || tr === "zoom" || tr === "zoom-out" || tr === "slide" || tr === "slide-right") {
+      alpha *= t;
+    }
   }
 
-  return { alpha, scale, offsetX };
+  return { alpha, scale, offsetX, wipeFrac, flashAmt };
+}
+
+function applyMaskClip(ctx, mask, bx, by, boxW, boxH, radius = 0) {
+  if (mask === "circle") {
+    const r = Math.min(boxW, boxH) / 2;
+    ctx.beginPath();
+    ctx.arc(bx + boxW / 2, by + boxH / 2, r, 0, Math.PI * 2);
+    ctx.clip();
+  } else if (mask === "rounded") {
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, Math.max(24, radius || 32));
+    ctx.clip();
+  } else if (mask === "split-left") {
+    ctx.beginPath();
+    ctx.rect(bx, by, boxW / 2, boxH);
+    ctx.clip();
+  } else if (mask === "split-right") {
+    ctx.beginPath();
+    ctx.rect(bx + boxW / 2, by, boxW / 2, boxH);
+    ctx.clip();
+  } else if (radius > 0) {
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, radius);
+    ctx.clip();
+  }
 }
 
 function computeMotionPreset(clip, localSec) {
@@ -396,6 +456,7 @@ export function compositeTimelineFrame(canvas, {
   subtitleCues,
   subConfig,
   stageFX,
+  trackStates = {},
   hitBoxes,
 }) {
   const ctx = canvas.getContext("2d");
@@ -415,9 +476,13 @@ export function compositeTimelineFrame(canvas, {
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, height);
 
-  // Active clips at current playhead
+  // Active clips at current playhead (respecting Filmora Track Hide/Show eye button)
   const active = clips.filter(
-    (c) => c.visible !== false && playheadSec >= c.start && playheadSec < c.start + c.duration
+    (c) =>
+      c.visible !== false &&
+      !trackStates[c.track]?.hidden &&
+      playheadSec >= c.start &&
+      playheadSec < c.start + c.duration
   );
 
   // Track 1: Main Video / Intro / Image
@@ -434,10 +499,17 @@ export function compositeTimelineFrame(canvas, {
 
   for (const clip of mainClips) {
     const localSec = Math.max(0, playheadSec - clip.start);
-    const { alpha, scale, offsetX } = computeTransition(clip, localSec);
+    const { alpha, scale, offsetX, wipeFrac, flashAmt } = computeTransition(clip, localSec);
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.globalCompositeOperation = clip.blendMode || "source-over";
     ctx.filter = buildFilterString(clip.color);
+
+    if (wipeFrac < 0.999) {
+      ctx.beginPath();
+      ctx.rect(0, 0, width * wipeFrac, height);
+      ctx.clip();
+    }
 
     if (clip.kind === "intro") {
       const logoImg = clip.logoUrl ? logoImagesMap.get(clip.logoUrl) : null;
@@ -466,15 +538,17 @@ export function compositeTimelineFrame(canvas, {
         if (clip.rotation) ctx.rotate((clip.rotation * Math.PI) / 180);
         if (clip.flipH || clip.flipV) ctx.scale(clip.flipH ? -1 : 1, clip.flipV ? -1 : 1);
         ctx.translate(-cx, -cy);
-        if (clip.borderRadius > 0) {
-          ctx.beginPath();
-          ctx.roundRect(bx, by, boxW, boxH, clip.borderRadius);
-          ctx.clip();
-        }
+        applyMaskClip(ctx, clip.mask || "none", bx, by, boxW, boxH, clip.borderRadius || 0);
         drawMediaFitted(ctx, el, bx, by, boxW, boxH, clip.fit || "contain");
         ctx.restore();
         recordHitBox(hitBoxes, clip.id, bx, by, boxW, boxH, width, height);
       }
+    }
+
+    if (flashAmt > 0.02) {
+      ctx.filter = "none";
+      ctx.fillStyle = `rgba(255,255,255,${(flashAmt * 0.75).toFixed(3)})`;
+      ctx.fillRect(0, 0, width, height);
     }
     ctx.restore();
   }
@@ -513,7 +587,9 @@ export function compositeTimelineFrame(canvas, {
 
     ctx.save();
     ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.globalCompositeOperation = clip.blendMode || "source-over";
     ctx.filter = buildFilterString(clip.color);
+    applyMaskClip(ctx, clip.mask || "none", bx, by, targetW, targetH, clip.borderRadius || 0);
     ctx.drawImage(src, bx, by, targetW, targetH);
     ctx.restore();
 
@@ -533,14 +609,16 @@ export function compositeTimelineFrame(canvas, {
   }
 
   // Track 4: Auto-Synced Karaoke Subtitles
-  drawSubtitlesTrack(ctx, {
-    width,
-    height,
-    cues: subtitleCues,
-    playheadMs: playheadSec * 1000,
-    subConfig,
-    hitBoxes,
-  });
+  if (!trackStates.subtitle?.hidden) {
+    drawSubtitlesTrack(ctx, {
+      width,
+      height,
+      cues: subtitleCues,
+      playheadMs: playheadSec * 1000,
+      subConfig,
+      hitBoxes,
+    });
+  }
 
   // Global Filmora Stage FX (Vignette, Light Leak, Scanlines, Top Progress Bar)
   drawGlobalStageFX(ctx, { width, height, playheadSec, totalDuration, stageFX });
