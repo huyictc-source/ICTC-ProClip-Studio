@@ -9,7 +9,9 @@ backend/workspace_media/
 frontend/node_modules/
 frontend/dist/
 
-# Local temporary assets
+# Local temporary assets & EXE release artifacts
+installer/build_tmp/
+release/
 tpose_mc_tripo3d.jpg
 *.log
 .DS_Store

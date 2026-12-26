@@ -88,28 +88,116 @@ function computeTransition(clip, localSec) {
   return { alpha, scale, offsetX };
 }
 
+function computeMotionPreset(clip, localSec) {
+  const dur = Math.max(0.2, clip.duration || 1);
+  const p = Math.max(0, Math.min(1, localSec / dur));
+  const m = clip.motion || "none";
+  if (m === "ken-burns-in") return { scale: 1 + p * 0.16, dx: 0, dy: 0 };
+  if (m === "ken-burns-out") return { scale: 1.16 - p * 0.16, dx: 0, dy: 0 };
+  if (m === "pan-left") return { scale: 1.1, dx: (0.5 - p) * 64, dy: 0 };
+  if (m === "pan-right") return { scale: 1.1, dx: (p - 0.5) * 64, dy: 0 };
+  if (m === "float") return { scale: 1, dx: 0, dy: Math.sin(localSec * 2.8) * 10 };
+  if (m === "pulse") return { scale: 1 + Math.sin(localSec * 4.2) * 0.045, dx: 0, dy: 0 };
+  return { scale: 1, dx: 0, dy: 0 };
+}
+
+function drawGlobalStageFX(ctx, { width, height, playheadSec, totalDuration, stageFX }) {
+  if (!stageFX) return;
+  ctx.save();
+
+  // 1. Cinematic Vignette
+  if (stageFX.vignette) {
+    const rad = ctx.createRadialGradient(
+      width / 2,
+      height / 2,
+      Math.min(width, height) * 0.34,
+      width / 2,
+      height / 2,
+      Math.max(width, height) * 0.72
+    );
+    rad.addColorStop(0, "rgba(0,0,0,0)");
+    rad.addColorStop(1, "rgba(2,6,18,0.62)");
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, width, height);
+  }
+
+  // 2. Warm Golden Light Leak Sweep
+  if (stageFX.lightLeak) {
+    ctx.globalCompositeOperation = "screen";
+    const lx = width * (0.2 + 0.6 * (0.5 + 0.5 * Math.sin(playheadSec * 0.65)));
+    const leak = ctx.createRadialGradient(lx, height * 0.15, 10, lx, height * 0.15, width * 0.55);
+    leak.addColorStop(0, "rgba(251, 191, 36, 0.24)");
+    leak.addColorStop(0.5, "rgba(249, 115, 22, 0.09)");
+    leak.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = leak;
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  // 3. Subtle Broadcast Scanlines
+  if (stageFX.scanlines) {
+    ctx.fillStyle = "rgba(0, 0, 0, 0.14)";
+    for (let y = 0; y < height; y += 4) {
+      ctx.fillRect(0, y, width, 1);
+    }
+  }
+
+  // 4. Sleek Top Video Progress Bar (popular Filmora / Shorts effect)
+  if (stageFX.progressBar && totalDuration > 0) {
+    const pct = Math.max(0, Math.min(1, playheadSec / totalDuration));
+    ctx.fillStyle = "rgba(15, 23, 42, 0.55)";
+    ctx.fillRect(0, 0, width, 5);
+    const barGrad = ctx.createLinearGradient(0, 0, width, 0);
+    barGrad.addColorStop(0, "#22d3ee");
+    barGrad.addColorStop(1, "#fbbf24");
+    ctx.fillStyle = barGrad;
+    ctx.fillRect(0, 0, width * pct, 5);
+  }
+
+  ctx.restore();
+}
+
 function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
   const { alpha, scale } = computeTransition(clip, localSec);
+  const mot = computeMotionPreset(clip, localSec);
   const isPortrait = height > width;
-  const baseFont = isPortrait ? 34 : 44;
-  const fontSize = Math.round(baseFont * (clip.scale ?? 1) * scale);
-  const cx = (clip.x ?? 0.5) * width;
-  const cy = (clip.y ?? 0.18) * height;
+  const baseFont = clip.style === "sticker" ? (isPortrait ? 22 : 24) : isPortrait ? 34 : 44;
+  const fontSize = Math.round(baseFont * (clip.scale ?? 1) * scale * mot.scale);
+  const cx = (clip.x ?? 0.5) * width + mot.dx;
+  const cy = (clip.y ?? 0.18) * height + mot.dy;
   const text = clip.text || "TIÊU ĐỀ MỚI";
   const subtext = clip.subtext || "";
 
   ctx.save();
   ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
-  ctx.font = `800 ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.font = `${clip.style === "sticker" ? "900" : "800"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
   const textW = Math.min(width * 0.86, ctx.measureText(text).width);
-  const padX = 22;
-  const padY = 14;
+  const padX = clip.style === "sticker" ? 18 : 22;
+  const padY = clip.style === "sticker" ? 10 : 14;
   const boxW = textW + padX * 2;
   const boxH = fontSize + (subtext ? 26 : 0) + padY * 2;
   const bx = cx - boxW / 2;
   const by = cy - boxH / 2;
 
-  if (clip.style === "lower-third") {
+  if (clip.rotation) {
+    ctx.translate(cx, cy);
+    ctx.rotate((clip.rotation * Math.PI) / 180);
+    ctx.translate(-cx, -cy);
+  }
+
+  if (clip.style === "sticker") {
+    const bgCol = clip.accentColor || "#ef4444";
+    ctx.fillStyle = bgCol;
+    ctx.shadowColor = bgCol;
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 999);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  } else if (clip.style === "lower-third") {
     ctx.fillStyle = "rgba(7, 14, 30, 0.84)";
     ctx.strokeStyle = clip.accentColor || "#22d3ee";
     ctx.lineWidth = 1.5;
@@ -126,10 +214,10 @@ function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
   ctx.textBaseline = "middle";
   ctx.fillStyle = clip.color || "#ffffff";
   ctx.shadowColor = "rgba(0,0,0,0.75)";
-  ctx.shadowBlur = 12;
+  ctx.shadowBlur = clip.style === "sticker" ? 4 : 12;
   ctx.fillText(text, cx, by + padY + fontSize * 0.52, width * 0.86);
 
-  if (subtext) {
+  if (subtext && clip.style !== "sticker") {
     ctx.shadowBlur = 0;
     ctx.font = `600 ${Math.max(13, Math.round(fontSize * 0.42))}px 'Segoe UI', system-ui, sans-serif`;
     ctx.fillStyle = clip.accentColor || "#22d3ee";
@@ -236,11 +324,13 @@ function drawSubtitlesTrack(ctx, { width, height, cues, playheadMs, subConfig, h
 export function compositeTimelineFrame(canvas, {
   clips,
   playheadSec,
+  totalDuration = 10,
   mediaElementsMap,
   logoImagesMap,
   chromaKey,
   subtitleCues,
   subConfig,
+  stageFX,
   hitBoxes,
 }) {
   const ctx = canvas.getContext("2d");
@@ -297,14 +387,27 @@ export function compositeTimelineFrame(canvas, {
     } else {
       const el = mediaElementsMap.get(clip.mediaId);
       if (el && (el.readyState === undefined || el.readyState >= 2)) {
-        const sc = (clip.scale ?? 1) * scale;
+        const mot = computeMotionPreset(clip, localSec);
+        const sc = (clip.scale ?? 1) * scale * mot.scale;
         const boxW = width * sc;
         const boxH = height * sc;
-        const cx = (clip.x ?? 0.5) * width + offsetX;
-        const cy = (clip.y ?? 0.5) * height;
+        const cx = (clip.x ?? 0.5) * width + offsetX + mot.dx;
+        const cy = (clip.y ?? 0.5) * height + mot.dy;
         const bx = cx - boxW / 2;
         const by = cy - boxH / 2;
+
+        ctx.save();
+        ctx.translate(cx, cy);
+        if (clip.rotation) ctx.rotate((clip.rotation * Math.PI) / 180);
+        if (clip.flipH || clip.flipV) ctx.scale(clip.flipH ? -1 : 1, clip.flipV ? -1 : 1);
+        ctx.translate(-cx, -cy);
+        if (clip.borderRadius > 0) {
+          ctx.beginPath();
+          ctx.roundRect(bx, by, boxW, boxH, clip.borderRadius);
+          ctx.clip();
+        }
         drawMediaFitted(ctx, el, bx, by, boxW, boxH, clip.fit || "contain");
+        ctx.restore();
         recordHitBox(hitBoxes, clip.id, bx, by, boxW, boxH, width, height);
       }
     }
@@ -373,4 +476,7 @@ export function compositeTimelineFrame(canvas, {
     subConfig,
     hitBoxes,
   });
+
+  // Global Filmora Stage FX (Vignette, Light Leak, Scanlines, Top Progress Bar)
+  drawGlobalStageFX(ctx, { width, height, playheadSec, totalDuration, stageFX });
 }

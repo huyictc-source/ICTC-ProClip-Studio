@@ -97,10 +97,26 @@ export default function InspectorPanel({ clip, onUpdate }) {
         </div>
       )}
 
-      {/* Transform (Scale, Opacity, Fit) */}
+      {/* Transform (Scale, Rotation, Flip, Radius, Opacity, Motion Preset) */}
       {clip.track !== "audio" && (
         <div className="space-y-2 pt-2 border-t border-slate-800 text-slate-400">
-          <span className="text-[10px] font-bold uppercase text-cyan-300">Biến đổi (Transform)</span>
+          <span className="text-[10px] font-bold uppercase text-cyan-300">Biến đổi &amp; Chuyển động (Filmora FX)</span>
+          <label className="block space-y-1">
+            <span>Chuyển động Keyframe (Motion)</span>
+            <select
+              value={clip.motion || "none"}
+              onChange={(e) => onUpdate(clip.id, { motion: e.target.value })}
+              className="w-full rounded bg-slate-950 border border-slate-700 px-2 py-1 text-white"
+            >
+              <option value="none">Đứng yên (Tĩnh)</option>
+              <option value="ken-burns-in">Ken Burns • Phóng to chậm</option>
+              <option value="ken-burns-out">Ken Burns • Thu nhỏ chậm</option>
+              <option value="pan-left">Lia máy sang trái (Pan Left)</option>
+              <option value="pan-right">Lia máy sang phải (Pan Right)</option>
+              <option value="float">Lơ lửng mềm (Float)</option>
+              <option value="pulse">Nhịp thở (Pulse)</option>
+            </select>
+          </label>
           <label className="block space-y-1">
             <div className="flex justify-between">
               <span>Tỷ lệ (Scale)</span>
@@ -116,6 +132,58 @@ export default function InspectorPanel({ clip, onUpdate }) {
               className="w-full accent-cyan-400 h-1"
             />
           </label>
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block space-y-1">
+              <div className="flex justify-between">
+                <span>Xoay</span>
+                <span className="text-cyan-300 tabular-nums">{clip.rotation || 0}°</span>
+              </div>
+              <input
+                type="range"
+                min="-180"
+                max="180"
+                step="1"
+                value={clip.rotation || 0}
+                onChange={(e) => onUpdate(clip.id, { rotation: parseInt(e.target.value, 10) })}
+                className="w-full accent-cyan-400 h-1"
+              />
+            </label>
+            <label className="block space-y-1">
+              <div className="flex justify-between">
+                <span>Bo góc</span>
+                <span className="text-cyan-300 tabular-nums">{clip.borderRadius || 0}px</span>
+              </div>
+              <input
+                type="range"
+                min="0"
+                max="48"
+                step="2"
+                value={clip.borderRadius || 0}
+                onChange={(e) => onUpdate(clip.id, { borderRadius: parseInt(e.target.value, 10) })}
+                className="w-full accent-cyan-400 h-1"
+              />
+            </label>
+          </div>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={() => onUpdate(clip.id, { flipH: !clip.flipH })}
+              className={`flex-1 py-1 rounded border text-[10px] font-semibold ${
+                clip.flipH ? "bg-cyan-500/20 border-cyan-400 text-cyan-200" : "bg-slate-950 border-slate-700 text-slate-300"
+              }`}
+            >
+              ↔ Lật ngang
+            </button>
+            <button
+              type="button"
+              onClick={() => onUpdate(clip.id, { flipV: !clip.flipV })}
+              className={`flex-1 py-1 rounded border text-[10px] font-semibold ${
+                clip.flipV ? "bg-cyan-500/20 border-cyan-400 text-cyan-200" : "bg-slate-950 border-slate-700 text-slate-300"
+              }`}
+            >
+              ↕ Lật dọc
+            </button>
+          </div>
           <label className="block space-y-1">
             <div className="flex justify-between">
               <span>Độ mờ (Opacity)</span>
@@ -147,9 +215,24 @@ export default function InspectorPanel({ clip, onUpdate }) {
         </div>
       )}
 
-      {/* Volume (Video / Overlay / Audio) */}
+      {/* Speed & Volume (Video / Overlay / Audio) */}
       {(clip.track === "video" || clip.track === "audio" || clip.track === "overlay") && clip.kind !== "intro" && (
-        <div className="space-y-1.5 pt-2 border-t border-slate-800 text-slate-400">
+        <div className="space-y-2 pt-2 border-t border-slate-800 text-slate-400">
+          <label className="block space-y-1">
+            <div className="flex justify-between">
+              <span className="text-cyan-300 font-semibold">⚡ Tốc độ phát (Speed)</span>
+              <span className="text-cyan-300 font-bold tabular-nums">{(clip.speed ?? 1).toFixed(2)}x</span>
+            </div>
+            <input
+              type="range"
+              min="0.25"
+              max="4"
+              step="0.25"
+              value={clip.speed ?? 1}
+              onChange={(e) => onUpdate(clip.id, { speed: parseFloat(e.target.value) })}
+              className="w-full accent-cyan-400 h-1"
+            />
+          </label>
           <div className="flex justify-between items-center">
             <span className="flex items-center gap-1 text-amber-300 font-semibold">
               <Volume2 className="w-3.5 h-3.5" /> Âm lượng clip
@@ -165,6 +248,21 @@ export default function InspectorPanel({ clip, onUpdate }) {
             onChange={(e) => onUpdate(clip.id, { volume: parseFloat(e.target.value) })}
             className="w-full accent-amber-400 h-1"
           />
+          <label className="block space-y-1">
+            <div className="flex justify-between">
+              <span>Fade-In / Fade-Out âm thanh</span>
+              <span className="text-amber-200 tabular-nums">{(clip.audioFade ?? 0).toFixed(1)}s</span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="3"
+              step="0.2"
+              value={clip.audioFade ?? 0}
+              onChange={(e) => onUpdate(clip.id, { audioFade: parseFloat(e.target.value) })}
+              className="w-full accent-amber-400 h-1"
+            />
+          </label>
         </div>
       )}
 

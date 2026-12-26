@@ -27,6 +27,9 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  Save,
+  FolderInput,
+  SlidersHorizontal,
 } from "lucide-react";
 import { INTRO_TEMPLATES } from "./data/introTemplates";
 import { ChromaKeyProcessor } from "./engine/chromaKeyWebGL";
@@ -83,7 +86,11 @@ export default function App() {
 
   // Project & NLE Timeline State
   const [aspectRatio, setAspectRatio] = useState("16:9");
-  const [leftTab, setLeftTab] = useState("intro"); // "intro" | "media" | "text" | "subtitles"
+  const [leftTab, setLeftTab] = useState("intro"); // "intro" | "media" | "text" | "fx" | "subtitles"
+  const [stageFX, setStageFX] = useState({ vignette: false, lightLeak: false, scanlines: false, progressBar: true });
+  const [audioDucking, setAudioDucking] = useState(true);
+  const stageFXRef = useRef(stageFX);
+  stageFXRef.current = stageFX;
   const [mediaBin, setMediaBin] = useState([]); // [{ id, serverMediaId, name, type, url, duration, width, height, file }]
   const [clips, setClips] = useState(INITIAL_CLIPS);
   const [historyPast, setHistoryPast] = useState([]);
@@ -216,10 +223,16 @@ export default function App() {
     setClips(next);
   };
 
-  // Sync HTML5 video/audio elements to timeline playhead
+  // Sync HTML5 video/audio elements to timeline playhead (with Speed, Audio Fade & Audio Ducking)
   const syncMediaToPlayhead = useCallback(
     (tSec, playing, forceSeek = false) => {
       const activeIds = new Set();
+      const hasVoiceActive =
+        audioDucking &&
+        clipsRef.current.some(
+          (c) => c.track === "audio" && String(c.name || "").includes("Giọng AI") && tSec >= c.start && tSec < c.start + c.duration
+        );
+
       for (const clip of clipsRef.current) {
         if (!clip.mediaId) continue;
         const el = mediaElementsRef.current.get(clip.mediaId);
@@ -228,14 +241,30 @@ export default function App() {
         const inRange = tSec >= clip.start && tSec < clip.start + clip.duration;
         if (inRange) {
           activeIds.add(clip.mediaId);
-          const targetMediaTime = Math.max(0, tSec - clip.start + (clip.mediaOffset || 0));
+          const spd = Math.max(0.25, Math.min(4, clip.speed ?? 1));
+          if (Math.abs((el.playbackRate || 1) - spd) > 0.02) el.playbackRate = spd;
+
+          const localSec = Math.max(0, tSec - clip.start);
+          const targetMediaTime = localSec * spd + (clip.mediaOffset || 0);
           const drift = Math.abs((el.currentTime || 0) - targetMediaTime);
           if (forceSeek || drift > 0.25) {
             try {
               el.currentTime = Math.min(el.duration || targetMediaTime, targetMediaTime);
             } catch {}
           }
-          el.volume = muted ? 0 : Math.max(0, Math.min(1, (clip.volume ?? 1) * volume));
+
+          // Audio Fade-In / Fade-Out + Automatic Audio Ducking on non-voice BGM tracks
+          let fadeMult = 1;
+          const fadeSec = clip.audioFade || 0;
+          if (fadeSec > 0) {
+            if (localSec < fadeSec) fadeMult = Math.min(fadeMult, localSec / fadeSec);
+            const rem = clip.duration - localSec;
+            if (rem < fadeSec) fadeMult = Math.min(fadeMult, Math.max(0, rem / fadeSec));
+          }
+          const isBgm = clip.track === "audio" && !String(clip.name || "").includes("Giọng AI");
+          const duckMult = hasVoiceActive && isBgm ? 0.28 : 1;
+
+          el.volume = muted ? 0 : Math.max(0, Math.min(1, (clip.volume ?? 1) * volume * fadeMult * duckMult));
           if (playing) {
             if (el.paused) el.play().catch(() => {});
           } else if (!el.paused) {
@@ -250,7 +279,7 @@ export default function App() {
         }
       }
     },
-    [muted, volume]
+    [muted, volume, audioDucking]
   );
 
   // Main 60fps Master Render Loop
@@ -300,11 +329,13 @@ export default function App() {
       compositeTimelineFrame(canvas, {
         clips: clipsRef.current,
         playheadSec: playheadRef.current,
+        totalDuration: totalDurationRef.current,
         mediaElementsMap: mediaElementsRef.current,
         logoImagesMap: logoImagesRef.current,
         chromaKey: chromaKeyRef.current,
         subtitleCues: subtitleCuesRef.current,
         subConfig: subConfigRef.current,
+        stageFX: stageFXRef.current,
         hitBoxes: hitBoxesRef.current,
       });
     };
@@ -493,6 +524,100 @@ export default function App() {
     setSelectedClipId(clip.id);
     setStatusText(`Đã chèn ${item.name} vào ${track.toUpperCase()}.`);
   };
+
+  // Add Filmora Sticker / Badge to Track 3
+  const handleAddSticker = (label, bgCol) => {
+    const clip = {
+      id: `stk-${Date.now()}`,
+      track: "text",
+      kind: "text",
+      style: "sticker",
+      name: `Sticker: ${label}`,
+      text: label,
+      color: "#ffffff",
+      accentColor: bgCol,
+      start: Number(playheadRef.current.toFixed(2)),
+      duration: 3.5,
+      x: 0.84,
+      y: 0.14,
+      scale: 1,
+      opacity: 1,
+      motion: "pulse",
+      transition: "zoom",
+    };
+    commitClips((prev) => [...prev, clip]);
+    setSelectedClipId(clip.id);
+    setStatusText(`Đã thêm Sticker "${label}" vào Timeline.`);
+  };
+
+  // Save / Load Project (.ictcproj JSON)
+  const handleSaveProject = () => {
+    const payload = {
+      app: "ICTC ProClip Studio",
+      version: appInfo.version,
+      aspectRatio,
+      stageFX,
+      clips,
+      subtitleCues,
+      subStyle,
+      subPosition,
+      subFontScale,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `ICTC_Project_${Date.now()}.ictcproj`;
+    a.click();
+    setStatusText("✅ Đã lưu file dự án (.ictcproj).");
+  };
+
+  const handleLoadProject = async (e) => {
+    const f = e.target.files?.[0];
+    if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      if (data.aspectRatio) setAspectRatio(data.aspectRatio);
+      if (data.stageFX) setStageFX(data.stageFX);
+      if (Array.isArray(data.clips)) commitClips(data.clips);
+      if (Array.isArray(data.subtitleCues)) setSubtitleCues(data.subtitleCues);
+      if (data.subStyle) setSubStyle(data.subStyle);
+      setStatusText(`✅ Đã mở dự án: ${f.name}`);
+    } catch {
+      setErrorMsg("File dự án .ictcproj không hợp lệ.");
+    }
+    e.target.value = "";
+  };
+
+  // Filmora-style Keyboard Shortcuts (Space Play/Pause, S Split, Delete, Ctrl+Z/Y, Arrows)
+  useEffect(() => {
+    const onKey = (e) => {
+      const tag = (e.target?.tagName || "").toLowerCase();
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        togglePlay();
+      } else if ((e.key === "s" || e.key === "S") && !e.ctrlKey) {
+        e.preventDefault();
+        handleSplitSelected();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        handleDeleteSelected();
+      } else if (e.ctrlKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        handleUndo();
+      } else if (e.ctrlKey && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        handleRedo();
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        handleSeek(playheadRef.current - 1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        handleSeek(playheadRef.current + 1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
 
   // Add Text / Lower-Third to Track 3
   const handleAddTextClip = (style) => {
@@ -946,6 +1071,21 @@ export default function App() {
           >
             <Redo2 className="w-3.5 h-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={handleSaveProject}
+            title="Lưu dự án (.ictcproj)"
+            className="p-1.5 rounded-lg glass-bar text-slate-300 hover:text-cyan-300"
+          >
+            <Save className="w-3.5 h-3.5" />
+          </button>
+          <label
+            title="Mở dự án (.ictcproj)"
+            className="p-1.5 rounded-lg glass-bar text-slate-300 hover:text-amber-300 cursor-pointer"
+          >
+            <FolderInput className="w-3.5 h-3.5" />
+            <input type="file" accept=".ictcproj,.json" onChange={handleLoadProject} className="hidden" />
+          </label>
         </div>
 
         {/* Right: License/Update + Export MP4 + Status */}
@@ -998,11 +1138,12 @@ export default function App() {
       <div className="flex-1 grid grid-cols-12 min-h-0">
         {/* LEFT PANEL: Library (Intro / Media / Text / AI Subtitles) */}
         <aside className="col-span-3 border-r border-slate-800 bg-[#070d1d]/85 flex flex-col min-h-0">
-          <div className="grid grid-cols-4 border-b border-slate-800 bg-slate-950/70 text-[10px] font-bold">
+          <div className="grid grid-cols-5 border-b border-slate-800 bg-slate-950/70 text-[10px] font-bold">
             {[
               { id: "intro", label: "Intro", icon: Sparkles },
               { id: "media", label: "Media", icon: FolderOpen },
-              { id: "text", label: "Chữ/HUD", icon: Type },
+              { id: "text", label: "Chữ", icon: Type },
+              { id: "fx", label: "FX/Tem", icon: SlidersHorizontal },
               { id: "subtitles", label: "Phụ đề", icon: Subtitles },
             ].map((t) => {
               const Icon = t.icon;
@@ -1119,6 +1260,70 @@ export default function App() {
                   </p>
                   <p className="text-[10px] text-slate-400">Khung kính mờ kèm thanh nhấn cyan/vàng chuyên nghiệp</p>
                 </button>
+              </div>
+            )}
+
+            {leftTab === "fx" && (
+              <div className="space-y-3 text-[11px]">
+                <div className="rounded-xl bg-slate-950/75 border border-cyan-500/20 p-2.5 space-y-2">
+                  <p className="font-bold text-cyan-300 uppercase text-[10px]">Hiệu ứng Điện ảnh Toàn khung (Filmora FX)</p>
+                  {[
+                    { k: "progressBar", label: "Thanh tiến trình (Progress Bar trên cùng)" },
+                    { k: "vignette", label: "Viền tối điện ảnh (Cinematic Vignette)" },
+                    { k: "lightLeak", label: "Ánh sáng vàng chuyển động (Light Leak)" },
+                    { k: "scanlines", label: "Lưới phát sóng (Broadcast Scanlines)" },
+                  ].map((fx) => (
+                    <label key={fx.k} className="flex items-center justify-between cursor-pointer py-0.5 text-slate-200">
+                      <span>{fx.label}</span>
+                      <input
+                        type="checkbox"
+                        checked={Boolean(stageFX[fx.k])}
+                        onChange={(e) => setStageFX((prev) => ({ ...prev, [fx.k]: e.target.checked }))}
+                        className="accent-cyan-400"
+                      />
+                    </label>
+                  ))}
+                  <label className="flex items-center justify-between cursor-pointer pt-1.5 border-t border-slate-800 text-amber-200">
+                    <span>Tự hạ nhạc nền khi có giọng nói (Audio Ducking)</span>
+                    <input
+                      type="checkbox"
+                      checked={audioDucking}
+                      onChange={(e) => setAudioDucking(e.target.checked)}
+                      className="accent-amber-400"
+                    />
+                  </label>
+                </div>
+
+                <div className="space-y-1.5">
+                  <p className="font-bold text-amber-300 uppercase text-[10px]">Stickers &amp; Nhãn nổi (Chèn vào Track 3)</p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {[
+                      { label: "● LIVE", col: "#ef4444" },
+                      { label: "★ ICTC OFFICIAL", col: "#0284c7" },
+                      { label: "🔥 HOT 2026", col: "#f97316" },
+                      { label: "▶ SUBSCRIBE", col: "#dc2626" },
+                      { label: "✦ HƯỚNG DẪN", col: "#10b981" },
+                      { label: "⚡ 4K ULTRA HD", col: "#eab308" },
+                    ].map((s) => (
+                      <button
+                        key={s.label}
+                        type="button"
+                        onClick={() => handleAddSticker(s.label, s.col)}
+                        className="py-1.5 px-2 rounded-lg font-black text-[10px] text-white border border-white/15 hover:brightness-110 transition truncate"
+                        style={{ backgroundColor: s.col }}
+                      >
+                        {s.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="rounded-lg bg-slate-950/60 border border-slate-800 p-2 text-[10px] text-slate-400 space-y-0.5">
+                  <p className="font-bold text-slate-300">Phím tắt nhanh (Filmora Style):</p>
+                  <p>• <b>Space</b>: Phát / Tạm dừng • <b>S</b>: Cắt đôi clip</p>
+                  <p>• <b>Delete</b>: Xóa clip • <b>← / →</b>: Tua ±1 giây</p>
+                  <p>• <b>Ctrl+Z / Ctrl+Y</b>: Hoàn tác / Làm lại</p>
+                </div>
               </div>
             )}
 
