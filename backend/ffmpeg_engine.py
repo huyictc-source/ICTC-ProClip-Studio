@@ -4,14 +4,40 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import sys
+from pathlib import Path
 from typing import Any, Dict, Optional
+
+
+def _resolve_bin(name: str) -> str:
+    """Prefer bundled bin/ffmpeg.exe & bin/ffprobe.exe in standalone PC installs, else system PATH."""
+    exe_name = f"{name}.exe" if os.name == "nt" else name
+    roots = [
+        Path(sys.executable).resolve().parent,
+        Path(sys.executable).resolve().parent.parent,
+        Path(__file__).resolve().parent.parent,
+        Path(__file__).resolve().parent,
+    ]
+    for r in roots:
+        cand = r / "bin" / exe_name
+        if cand.exists():
+            return str(cand)
+        cand2 = r / exe_name
+        if cand2.exists():
+            return str(cand2)
+    return shutil.which(name) or name
+
+
+FFMPEG_BIN = _resolve_bin("ffmpeg")
+FFPROBE_BIN = _resolve_bin("ffprobe")
 
 
 def probe_media(file_path: str) -> Dict[str, Any]:
     """Extract duration, resolution, fps, and audio presence via ffprobe."""
     cmd = [
-        "ffprobe",
+        FFPROBE_BIN,
         "-v",
         "quiet",
         "-print_format",
@@ -66,7 +92,7 @@ def lossless_cut(input_path: str, start_sec: float, end_sec: float, output_path:
     start = max(0.0, float(start_sec))
     end = max(start + 0.1, float(end_sec))
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-y",
         "-ss",
         f"{start:.3f}",
@@ -111,7 +137,7 @@ def transcode_to_mp4(
 
     last_err = ""
     for enc_name, enc_args in encoders:
-        cmd = ["ffmpeg", "-y", "-i", input_path]
+        cmd = [FFMPEG_BIN, "-y", "-i", input_path]
         if vf_filters:
             cmd += ["-vf", ",".join(vf_filters)]
         cmd += [
@@ -139,7 +165,7 @@ def transcode_to_mp4(
 def denoise_audio_track(input_path: str, output_path: str) -> str:
     """AI-grade FFmpeg FFT speech denoiser + loudness normalization (clean fan/mic noise)."""
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-y",
         "-i",
         input_path,
@@ -171,7 +197,7 @@ def detect_speech_segments(
     meta = probe_media(input_path)
     total_dur = float(meta.get("duration") or 0.0)
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-i",
         input_path,
         "-af",
@@ -226,7 +252,7 @@ def extract_waveform_peaks(input_path: str, num_bars: int = 96) -> list[float]:
     import struct
 
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-v",
         "quiet",
         "-i",
@@ -266,7 +292,7 @@ def extract_waveform_peaks(input_path: str, num_bars: int = 96) -> list[float]:
 def create_preview_proxy(input_path: str, output_path: str) -> str:
     """Create a fast, silky 60fps 720p preview proxy for heavy 4K screen recordings."""
     cmd = [
-        "ffmpeg",
+        FFMPEG_BIN,
         "-y",
         "-i",
         input_path,

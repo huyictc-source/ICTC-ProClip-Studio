@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Dict, Tuple
 
 import httpx
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent.parent
 VERSION_FILE = ROOT_DIR / "version.json"
 
 

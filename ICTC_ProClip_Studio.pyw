@@ -10,8 +10,9 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 BACKEND_DIR = ROOT / "backend"
+SERVER_EXE = ROOT / "ICTC_Film_Server.exe"
 VENV_PY = BACKEND_DIR / ".venv" / "Scripts" / "python.exe"
 APP_URL = "http://127.0.0.1:8001"
 
@@ -40,14 +41,21 @@ def _find_edge_or_chrome() -> str | None:
 def main() -> None:
     server_proc = None
     if not _is_server_ready():
-        py_exe = str(VENV_PY) if VENV_PY.exists() else sys.executable
         creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        server_proc = subprocess.Popen(
-            [py_exe, "main.py"],
-            cwd=str(BACKEND_DIR),
-            creationflags=creation_flags,
-        )
-        for _ in range(40):
+        if SERVER_EXE.exists():
+            server_proc = subprocess.Popen(
+                [str(SERVER_EXE)],
+                cwd=str(ROOT),
+                creationflags=creation_flags,
+            )
+        else:
+            py_exe = str(VENV_PY) if VENV_PY.exists() else sys.executable
+            server_proc = subprocess.Popen(
+                [py_exe, "main.py"],
+                cwd=str(BACKEND_DIR),
+                creationflags=creation_flags,
+            )
+        for _ in range(60):
             if _is_server_ready():
                 break
             time.sleep(0.25)

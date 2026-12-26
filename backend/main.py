@@ -11,6 +11,7 @@ import re
 import subprocess
 import tempfile
 import uuid
+import sys
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -23,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ffmpeg_engine import (
+    FFMPEG_BIN,
     create_preview_proxy,
     denoise_audio_track,
     detect_speech_segments,
@@ -34,12 +36,17 @@ from ffmpeg_engine import (
 from license_engine import activate_license, deactivate_license, get_license_status
 from updater_engine import apply_git_update, check_for_updates, read_version_info
 
-logger = logging.getLogger("ictc_proclip_studio")
+logger = logging.getLogger("ictc_film")
 
-app = FastAPI(title="ICTC ProClip Studio API")
+app = FastAPI(title="ICTC Film API")
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
-WORKSPACE_MEDIA_DIR = Path(__file__).resolve().parent / "workspace_media"
+if getattr(sys, "frozen", False):
+    ROOT_DIR = Path(sys.executable).resolve().parent
+    WORKSPACE_MEDIA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ICTC_Film" / "workspace_media"
+else:
+    ROOT_DIR = Path(__file__).resolve().parent.parent
+    WORKSPACE_MEDIA_DIR = Path(__file__).resolve().parent / "workspace_media"
+
 WORKSPACE_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
 
@@ -572,9 +579,9 @@ def _get_whisper_model(model_size: str = "base"):
 def _transcribe_file_sync(input_path: str, language: str, model_size: str) -> Dict[str, Any]:
     wav_path = f"{input_path}.16k.wav"
     try:
-        # Extract clean 16kHz mono PCM audio using system ffmpeg
+        # Extract clean 16kHz mono PCM audio using bundled or system ffmpeg
         cmd = [
-            "ffmpeg",
+            FFMPEG_BIN,
             "-y",
             "-i",
             input_path,
@@ -679,6 +686,17 @@ if FRONTEND_DIST_DIR.exists():
 
 
 if __name__ == "__main__":
+    import sys
     import uvicorn
 
-    uvicorn.run("main:app", host="127.0.0.1", port=8001, reload=False)
+    if getattr(sys, "frozen", False):
+        log_dir = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "ICTC_Film"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_file = open(log_dir / "server.log", "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = log_file
+        if sys.stderr is None:
+            sys.stderr = log_file
+        uvicorn.run(app, host="127.0.0.1", port=8001, log_level="warning", log_config=None)
+    else:
+        uvicorn.run(app, host="127.0.0.1", port=8001, log_level="warning")

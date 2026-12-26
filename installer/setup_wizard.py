@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import zipfile
 
 APP_NAME = "ICTC Film"
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
 
 
 def _payload_path() -> Path:
@@ -199,22 +199,26 @@ class SetupWizard(tk.Tk):
                         pct = 15 + int((idx / total) * 45)
                         self._set_progress(pct, f"Đang giải nén ({idx}/{total})...")
 
-            # Setup Python venv if missing
-            venv_py = dest / "backend" / ".venv" / "Scripts" / "python.exe"
-            if not venv_py.exists():
-                self._set_progress(65, "Đang thiết lập môi trường Python Backend (lần đầu ~30s)...")
-                subprocess.run(
-                    ["python", "-m", "venv", str(dest / "backend" / ".venv")],
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    check=False,
-                )
-                if venv_py.exists():
-                    self._set_progress(75, "Đang cài đặt thư viện FastAPI, Edge-TTS, Whisper...")
+            # Standalone Full Bundle already ships ICTC_Film_Server.exe + bin/ffmpeg.exe (zero Python/pip needed!)
+            server_exe = dest / "ICTC_Film_Server.exe"
+            if not server_exe.exists():
+                venv_py = dest / "backend" / ".venv" / "Scripts" / "python.exe"
+                if not venv_py.exists():
+                    self._set_progress(65, "Đang thiết lập môi trường Python Backend (lần đầu ~30s)...")
                     subprocess.run(
-                        [str(venv_py), "-m", "pip", "install", "-q", "-r", str(dest / "backend" / "requirements.txt")],
+                        ["python", "-m", "venv", str(dest / "backend" / ".venv")],
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         check=False,
                     )
+                    if venv_py.exists():
+                        self._set_progress(75, "Đang cài đặt thư viện FastAPI, Edge-TTS, Whisper...")
+                        subprocess.run(
+                            [str(venv_py), "-m", "pip", "install", "-q", "-r", str(dest / "backend" / "requirements.txt")],
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            check=False,
+                        )
+            else:
+                self._set_progress(84, "Đã giải nén trọn gói ICTC Film Server & FFmpeg độc lập!")
 
             exe_path = dest / "ICTC_Film.exe"
             ico_dest = dest / "assets" / "brand" / "ictc_film.ico"
