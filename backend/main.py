@@ -1,0 +1,617 @@
+"""AI Digital Presenter & VFX Studio — FastAPI TTS + Word-Timing Backend."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import logging
+import os
+import re
+import subprocess
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List
+
+import edge_tts
+import httpx
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from ffmpeg_engine import lossless_cut, probe_media, transcode_to_mp4
+from license_engine import activate_license, deactivate_license, get_license_status
+from updater_engine import apply_git_update, check_for_updates, read_version_info
+
+logger = logging.getLogger("ictc_proclip_studio")
+
+app = FastAPI(title="ICTC ProClip Studio API")
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+WORKSPACE_MEDIA_DIR = Path(__file__).resolve().parent / "workspace_media"
+WORKSPACE_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist"
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SUPPORTED_VOICES = [
+    {"id": "vi-VN-NamMinhNeural", "name": "Nam Minh (Nam - Miền Bắc/Chuẩn)", "gender": "Male"},
+    {"id": "vi-VN-HoaiMyNeural", "name": "Hoài My (Nữ - Miền Nam/Dịu dàng)", "gender": "Female"},
+]
+
+
+class TTSRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=2500)
+    voice: str = Field(default="vi-VN-NamMinhNeural")
+    rate: str = Field(default="+0%")
+    scene_id: str = Field(default="")
+
+
+class CloudLipSyncRequest(BaseModel):
+    provider: str = Field(default="fal")  # "fal" | "did"
+    api_key: str = Field(..., min_length=6)
+    image_base64: str = Field(..., min_length=32)
+    audio_base64: str = Field(..., min_length=32)
+    image_mime: str = Field(default="image/jpeg")
+    audio_mime: str = Field(default="audio/mpeg")
+
+
+def _estimate_word_timings(text: str, total_ms: float) -> List[Dict[str, Any]]:
+    words = [w for w in re.split(r"\s+", text.strip()) if w]
+    if not words:
+        return []
+    weights = [max(2, len(w)) for w in words]
+    total_weight = sum(weights)
+    cursor = 0.0
+    timings: List[Dict[str, Any]] = []
+    for word, w in zip(words, weights):
+        dur = (w / total_weight) * total_ms
+        timings.append({
+            "text": word,
+            "start_ms": round(cursor, 1),
+            "end_ms": round(cursor + dur, 1),
+        })
+        cursor += dur
+    return timings
+
+
+async def _run_edge_tts(text: str, voice: str, rate: str) -> tuple[bytes, List[Dict[str, Any]]]:
+    kwargs: Dict[str, Any] = {"boundary": "WordBoundary"}
+    if rate and rate != "+0%":
+        kwargs["rate"] = rate
+
+    communicate = edge_tts.Communicate(text=text, voice=voice, **kwargs)
+    audio_buf = io.BytesIO()
+    words: List[Dict[str, Any]] = []
+
+    async for chunk in communicate.stream():
+        ctype = chunk.get("type")
+        if ctype == "audio":
+            audio_buf.write(chunk["data"])
+        elif ctype in ("WordBoundary", "SentenceBoundary"):
+            offset_ms = float(chunk.get("offset", 0)) / 10000.0
+            dur_ms = float(chunk.get("duration", 0)) / 10000.0
+            wtext = str(chunk.get("text", "")).strip()
+            if wtext:
+                words.append({
+                    "text": wtext,
+                    "start_ms": round(offset_ms, 1),
+                    "end_ms": round(offset_ms + dur_ms, 1),
+                })
+
+    return audio_buf.getvalue(), words
+
+
+async def _run_google_fallback(text: str) -> bytes:
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?;,])\s+", text) if s.strip()]
+    chunks: List[str] = []
+    buf = ""
+    for sent in sentences:
+        if len(buf) + len(sent) + 1 > 180:
+            if buf:
+                chunks.append(buf)
+            buf = sent[:180]
+        else:
+            buf = f"{buf} {sent}".strip()
+    if buf:
+        chunks.append(buf)
+
+    out = io.BytesIO()
+    async with httpx.AsyncClient(timeout=8.0) as client:
+        for ch in chunks or [text[:180]]:
+            r = await client.get(
+                "https://translate.google.com/translate_tts",
+                params={"ie": "UTF-8", "q": ch, "tl": "vi", "client": "tw-ob"},
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            if r.status_code == 200 and r.content:
+                out.write(r.content)
+    return out.getvalue()
+
+
+class LicenseActivateRequest(BaseModel):
+    key: str = Field(..., min_length=8)
+
+
+class LosslessCutRequest(BaseModel):
+    media_id: str = Field(..., min_length=4)
+    start_sec: float = Field(default=0.0, ge=0.0)
+    end_sec: float = Field(..., gt=0.0)
+
+
+@app.get("/api/health")
+async def health():
+    ver = read_version_info()
+    return {
+        "ok": True,
+        "service": ver.get("app_name", "ICTC ProClip Studio"),
+        "version": ver.get("version", "1.0.0"),
+        "voices": SUPPORTED_VOICES,
+        "license": get_license_status(),
+    }
+
+
+@app.get("/api/app/info")
+async def app_info():
+    return {"ok": True, "app": read_version_info(), "license": get_license_status()}
+
+
+@app.get("/api/app/update-check")
+async def app_update_check():
+    return await check_for_updates()
+
+
+@app.post("/api/app/update-pull")
+async def app_update_pull():
+    res = await asyncio.to_thread(apply_git_update)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("detail", "Cập nhật thất bại."))
+    return res
+
+
+@app.get("/api/license/status")
+async def license_status():
+    return {"ok": True, "license": get_license_status()}
+
+
+@app.post("/api/license/activate")
+async def license_activate(req: LicenseActivateRequest):
+    res = activate_license(req.key)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("detail", "Key bản quyền không hợp lệ."))
+    return res
+
+
+@app.post("/api/license/deactivate")
+async def license_deactivate():
+    return deactivate_license()
+
+
+@app.post("/api/media/upload")
+async def upload_media(file: UploadFile = File(...)):
+    """Store uploaded media locally for LosslessCut & FFmpeg MP4 export, returning ffprobe metadata."""
+    ext = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
+    media_id = f"{uuid.uuid4().hex[:12]}{ext}"
+    dest = WORKSPACE_MEDIA_DIR / media_id
+    with open(dest, "wb") as f:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+    meta = await asyncio.to_thread(probe_media, str(dest))
+    return {
+        "ok": True,
+        "media_id": media_id,
+        "filename": file.filename or media_id,
+        "url": f"/api/media/file/{media_id}",
+        **meta,
+    }
+
+
+@app.get("/api/media/file/{media_id}")
+async def serve_media_file(media_id: str):
+    safe = os.path.basename(media_id)
+    target = WORKSPACE_MEDIA_DIR / safe
+    if not target.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media.")
+    return FileResponse(str(target))
+
+
+@app.post("/api/export/lossless-cut")
+async def export_lossless_cut(req: LosslessCutRequest):
+    """LosslessCut-style instant video cut via FFmpeg -c copy (zero quality loss)."""
+    lic = get_license_status()
+    if not lic.get("can_export_hd"):
+        raise HTTPException(status_code=403, detail="Bản dùng thử đã hết hạn. Vui lòng nhập Key bản quyền ICTC để xuất video.")
+
+    safe = os.path.basename(req.media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file nguồn trên server.")
+
+    ext = src.suffix or ".mp4"
+    out_path = WORKSPACE_MEDIA_DIR / f"cut_{uuid.uuid4().hex[:8]}{ext}"
+    try:
+        await asyncio.to_thread(lossless_cut, str(src), req.start_sec, req.end_sec, str(out_path))
+        data = out_path.read_bytes()
+        return Response(
+            content=data,
+            media_type="video/mp4",
+            headers={"Content-Disposition": f'attachment; filename="ICTC_LosslessCut_{safe}"'},
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        try:
+            if out_path.exists():
+                out_path.unlink()
+        except OSError:
+            pass
+
+
+@app.post("/api/export/mp4")
+async def export_mp4_ffmpeg(
+    file: UploadFile = File(...),
+    fps: int = Form(default=60),
+    srt_content: str = Form(default=""),
+):
+    """Convert recorded WebM/canvas stream to broadcast MP4 H.264 (h264_amf / libx264) with optional SRT burn-in."""
+    lic = get_license_status()
+    if not lic.get("can_export_hd"):
+        raise HTTPException(status_code=403, detail="Bản dùng thử đã hết hạn. Vui lòng kích hoạt Key bản quyền ICTC.")
+
+    ext = os.path.splitext(file.filename or "capture.webm")[1] or ".webm"
+    in_path = WORKSPACE_MEDIA_DIR / f"in_{uuid.uuid4().hex[:10]}{ext}"
+    out_path = WORKSPACE_MEDIA_DIR / f"out_{uuid.uuid4().hex[:10]}.mp4"
+    srt_path = WORKSPACE_MEDIA_DIR / f"sub_{uuid.uuid4().hex[:10]}.srt" if srt_content.strip() else None
+
+    with open(in_path, "wb") as f:
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+
+    if srt_path:
+        srt_path.write_text(srt_content, encoding="utf-8")
+
+    try:
+        info = await asyncio.to_thread(
+            transcode_to_mp4,
+            str(in_path),
+            str(out_path),
+            fps,
+            str(srt_path) if srt_path else None,
+            True,
+        )
+        data = out_path.read_bytes()
+        return Response(
+            content=data,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": 'attachment; filename="ICTC_ProClip_Studio_HD.mp4"',
+                "X-FFmpeg-Encoder": info.get("encoder", "libx264"),
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        for p in (in_path, out_path, srt_path):
+            try:
+                if p and p.exists():
+                    p.unlink()
+            except OSError:
+                pass
+
+
+@app.post("/api/tts")
+async def synthesize_tts(req: TTSRequest):
+    cleaned = req.text.strip()
+    if not cleaned:
+        raise HTTPException(status_code=422, detail="Nội dung lời dẫn không được để trống.")
+
+    voice = req.voice if req.voice in {v["id"] for v in SUPPORTED_VOICES} else "vi-VN-NamMinhNeural"
+    rate = req.rate if re.match(r"^[+-]\d{1,2}%$", req.rate or "") else "+0%"
+
+    audio_bytes = b""
+    words: List[Dict[str, Any]] = []
+    provider = f"edge-tts:{voice}"
+
+    # 1. Try requested Microsoft Edge-TTS voice with WordBoundary timestamps
+    try:
+        audio_bytes, words = await asyncio.wait_for(_run_edge_tts(cleaned, voice, rate), timeout=8.0)
+    except Exception as exc:
+        logger.warning("Primary Edge-TTS '%s' failed (%s), trying secondary voice.", voice, exc)
+        alt_voice = "vi-VN-HoaiMyNeural" if voice == "vi-VN-NamMinhNeural" else "vi-VN-NamMinhNeural"
+        try:
+            audio_bytes, words = await asyncio.wait_for(_run_edge_tts(cleaned, alt_voice, "+0%"), timeout=6.0)
+            provider = f"edge-tts:{alt_voice}"
+        except Exception as exc2:
+            logger.warning("Secondary Edge-TTS failed (%s), falling back to Google TTS.", exc2)
+
+    # 2. Fallback to Google Vietnamese TTS if Edge-TTS is temporarily rate-limited
+    if not audio_bytes:
+        try:
+            audio_bytes = await _run_google_fallback(cleaned)
+            provider = "google-tts:vi"
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Không thể tạo giọng nói: {exc}") from exc
+
+    if not audio_bytes:
+        raise HTTPException(status_code=503, detail="Dịch vụ TTS không trả về dữ liệu âm thanh.")
+
+    # Estimate duration (~48kbps MP3 = ~6000 bytes/sec) if WordBoundary wasn't returned
+    est_duration_ms = round(max(1200.0, (len(audio_bytes) / 6000.0) * 1000.0), 1)
+    if words:
+        duration_ms = max(est_duration_ms, words[-1]["end_ms"] + 250.0)
+    else:
+        duration_ms = est_duration_ms
+        words = _estimate_word_timings(cleaned, duration_ms)
+
+    return {
+        "ok": True,
+        "scene_id": req.scene_id,
+        "provider": provider,
+        "mime_type": "audio/mpeg",
+        "audio_base64": base64.b64encode(audio_bytes).decode("utf-8"),
+        "duration_ms": round(duration_ms, 1),
+        "words": words,
+    }
+
+
+@app.post("/api/lipsync")
+async def generate_cloud_lipsync(req: CloudLipSyncRequest):
+    """Generate real talking-head video via Cloud AI Lip-Sync API (fal.ai SadTalker or D-ID)."""
+    provider = (req.provider or "fal").lower().strip()
+    api_key = req.api_key.strip()
+    img_data_uri = f"data:{req.image_mime};base64,{req.image_base64}"
+    aud_data_uri = f"data:{req.audio_mime};base64,{req.audio_base64}"
+
+    if provider == "fal":
+        headers = {"Authorization": f"Key {api_key}", "Content-Type": "application/json"}
+        payload = {
+            "source_image_url": img_data_uri,
+            "driven_audio_url": aud_data_uri,
+            "still_mode": False,
+            "preprocess": "full",
+            "expression_scale": 1.15,
+            "face_enhancer": "gfpgan",
+        }
+        async with httpx.AsyncClient(timeout=180.0) as client:
+            submit = await client.post(
+                "https://queue.fal.run/fal-ai/sadtalker",
+                headers=headers,
+                json=payload,
+            )
+            if submit.status_code >= 400:
+                raise HTTPException(
+                    status_code=submit.status_code,
+                    detail=f"Lỗi fal.ai ({submit.status_code}): {submit.text[:300]}",
+                )
+            sub_json = submit.json()
+            status_url = sub_json.get("status_url")
+            response_url = sub_json.get("response_url")
+            if not status_url or not response_url:
+                vid = (sub_json.get("video") or {}).get("url")
+                if vid:
+                    return {"ok": True, "provider": "fal", "video_url": vid}
+                raise HTTPException(status_code=502, detail="fal.ai không trả về URL tác vụ.")
+
+            for _ in range(90):
+                await asyncio.sleep(2.0)
+                st = await client.get(status_url, headers=headers)
+                if st.status_code >= 400:
+                    continue
+                st_json = st.json()
+                state = st_json.get("status")
+                if state == "COMPLETED":
+                    res = await client.get(response_url, headers=headers)
+                    res_json = res.json()
+                    video_url = (res_json.get("video") or {}).get("url")
+                    if not video_url:
+                        raise HTTPException(status_code=502, detail="fal.ai hoàn tất nhưng không có video URL.")
+                    return {"ok": True, "provider": "fal", "video_url": video_url}
+                if state in ("FAILED", "CANCELLED"):
+                    raise HTTPException(status_code=502, detail=f"fal.ai render thất bại: {st_json}")
+
+            raise HTTPException(status_code=504, detail="Hết thời gian chờ render Cloud AI Lip-Sync (fal.ai).")
+
+    if provider == "did":
+        auth_val = api_key if api_key.lower().startswith("basic ") else f"Basic {api_key}"
+        headers = {"Authorization": auth_val, "Content-Type": "application/json"}
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            # 1. Upload image & audio to D-ID temporary storage
+            img_bytes = base64.b64decode(req.image_base64)
+            aud_bytes = base64.b64decode(req.audio_base64)
+            up_img = await client.post(
+                "https://api.d-id.com/images",
+                headers={"Authorization": auth_val},
+                files={"image": ("presenter.jpg", img_bytes, req.image_mime)},
+            )
+            if up_img.status_code >= 400:
+                raise HTTPException(status_code=up_img.status_code, detail=f"Lỗi upload ảnh D-ID: {up_img.text[:250]}")
+            up_aud = await client.post(
+                "https://api.d-id.com/audios",
+                headers={"Authorization": auth_val},
+                files={"audio": ("speech.mp3", aud_bytes, req.audio_mime)},
+            )
+            if up_aud.status_code >= 400:
+                raise HTTPException(status_code=up_aud.status_code, detail=f"Lỗi upload audio D-ID: {up_aud.text[:250]}")
+
+            talk_res = await client.post(
+                "https://api.d-id.com/talks",
+                headers=headers,
+                json={
+                    "source_url": up_img.json().get("url"),
+                    "script": {"type": "audio", "audio_url": up_aud.json().get("url")},
+                    "config": {"fluent": True, "pad_audio": 0.0},
+                },
+            )
+            if talk_res.status_code >= 400:
+                raise HTTPException(status_code=talk_res.status_code, detail=f"Lỗi tạo talk D-ID: {talk_res.text[:250]}")
+            talk_id = talk_res.json().get("id")
+
+            for _ in range(75):
+                await asyncio.sleep(2.0)
+                poll = await client.get(f"https://api.d-id.com/talks/{talk_id}", headers={"Authorization": auth_val})
+                pjson = poll.json()
+                if pjson.get("status") == "done" and pjson.get("result_url"):
+                    return {"ok": True, "provider": "did", "video_url": pjson["result_url"]}
+                if pjson.get("status") == "error":
+                    raise HTTPException(status_code=502, detail=f"D-ID lỗi render: {pjson}")
+
+            raise HTTPException(status_code=504, detail="Hết thời gian chờ D-ID render video.")
+
+    raise HTTPException(status_code=400, detail=f"Nhà cung cấp Cloud Lip-Sync không được hỗ trợ: {provider}")
+
+
+@app.get("/api/proxy-video")
+async def proxy_video(url: str):
+    """CORS-safe proxy so WebGL Chroma-Key canvas can process Cloud AI MP4 streams cleanly."""
+    if not url.startswith("https://"):
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ URL HTTPS.")
+    async with httpx.AsyncClient(timeout=60.0, follow_redirects=True) as client:
+        r = await client.get(url)
+        if r.status_code >= 400:
+            raise HTTPException(status_code=r.status_code, detail="Không thể tải video từ Cloud AI.")
+        return Response(
+            content=r.content,
+            media_type=r.headers.get("content-type", "video/mp4"),
+            headers={"Access-Control-Allow-Origin": "*"},
+        )
+
+
+_WHISPER_MODELS: Dict[str, Any] = {}
+
+
+def _get_whisper_model(model_size: str = "base"):
+    from faster_whisper import WhisperModel
+
+    size = model_size if model_size in ("tiny", "base", "small") else "base"
+    if size not in _WHISPER_MODELS:
+        _WHISPER_MODELS[size] = WhisperModel(size, device="cpu", compute_type="int8")
+    return _WHISPER_MODELS[size]
+
+
+def _transcribe_file_sync(input_path: str, language: str, model_size: str) -> Dict[str, Any]:
+    wav_path = f"{input_path}.16k.wav"
+    try:
+        # Extract clean 16kHz mono PCM audio using system ffmpeg
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            input_path,
+            "-vn",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "16000",
+            "-ac",
+            "1",
+            wav_path,
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+        if proc.returncode != 0 or not os.path.exists(wav_path):
+            err_tail = proc.stderr.decode("utf-8", errors="ignore")[-260:]
+            raise RuntimeError(f"Không tách được âm thanh từ clip (clip có thể không có tiếng): {err_tail}")
+
+        model = _get_whisper_model(model_size)
+        lang_arg = None if language == "auto" else language
+        segments, info = model.transcribe(
+            wav_path,
+            language=lang_arg,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 380},
+        )
+
+        cues: List[Dict[str, Any]] = []
+        all_words: List[Dict[str, Any]] = []
+        for idx, seg in enumerate(segments):
+            seg_text = (seg.text or "").strip()
+            if not seg_text:
+                continue
+            seg_words: List[Dict[str, Any]] = []
+            if seg.words:
+                for w in seg.words:
+                    wt = (w.word or "").strip()
+                    if not wt:
+                        continue
+                    w_obj = {
+                        "text": wt,
+                        "start_ms": round(float(w.start) * 1000.0, 1),
+                        "end_ms": round(float(w.end) * 1000.0, 1),
+                    }
+                    seg_words.append(w_obj)
+                    all_words.append(w_obj)
+            cues.append({
+                "id": f"cue-{idx + 1}",
+                "start_ms": round(float(seg.start) * 1000.0, 1),
+                "end_ms": round(float(seg.end) * 1000.0, 1),
+                "text": seg_text,
+                "words": seg_words,
+            })
+
+        return {
+            "ok": True,
+            "language": getattr(info, "language", language),
+            "duration_sec": round(float(getattr(info, "duration", 0.0)), 2),
+            "cues": cues,
+            "words": all_words,
+        }
+    finally:
+        for p in (wav_path, input_path):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+@app.post("/api/transcribe")
+async def transcribe_clip(
+    file: UploadFile = File(...),
+    language: str = Form(default="vi"),
+    model_size: str = Form(default="base"),
+):
+    """Offline Whisper STT: extract audio from uploaded screen clip & return word-level Vietnamese subtitles."""
+    ext = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+        tmp_path = tmp.name
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            tmp.write(chunk)
+
+    try:
+        result = await asyncio.to_thread(_transcribe_file_sync, tmp_path, language, model_size)
+        return result
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Chưa cài đặt faster-whisper trên Backend. Hãy chạy: pip install faster-whisper",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+# Serve compiled React frontend when running as PC Desktop App (single-port mode on http://127.0.0.1:8001)
+if FRONTEND_DIST_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend_dist")
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run("main:app", host="127.0.0.1", port=8001, reload=False)

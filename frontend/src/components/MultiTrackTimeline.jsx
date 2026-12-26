@@ -1,0 +1,268 @@
+import React, { useRef } from "react";
+import { Copy, Film, Layers, Music, Scissors, Subtitles, Trash2, Type, ZoomIn, ZoomOut } from "lucide-react";
+
+const TRACKS = [
+  { id: "video", label: "T1 • Video & Intro", icon: Film, color: "from-cyan-500/35 to-blue-600/35 border-cyan-400/60" },
+  { id: "overlay", label: "T2 • MC / Overlay", icon: Layers, color: "from-emerald-500/35 to-teal-600/35 border-emerald-400/60" },
+  { id: "text", label: "T3 • Chữ & HUD", icon: Type, color: "from-amber-500/35 to-orange-600/35 border-amber-400/60" },
+  { id: "subtitle", label: "T4 • Phụ đề AI", icon: Subtitles, color: "from-fuchsia-500/35 to-purple-600/35 border-fuchsia-400/60" },
+  { id: "audio", label: "T5 • Âm thanh", icon: Music, color: "from-sky-500/35 to-indigo-600/35 border-sky-400/60" },
+];
+
+function fmt(sec) {
+  const s = Math.max(0, sec || 0);
+  const m = Math.floor(s / 60);
+  const r = Math.floor(s % 60);
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+}
+
+export default function MultiTrackTimeline({
+  clips,
+  subtitleCues,
+  playheadSec,
+  totalDuration,
+  selectedClipId,
+  pxPerSec,
+  onZoomChange,
+  onSeek,
+  onSelectClip,
+  onMoveClip,
+  onTrimClip,
+  onSplitSelected,
+  onDuplicateSelected,
+  onDeleteSelected,
+  onLosslessCutSelected,
+  canLosslessCut,
+}) {
+  const scrollRef = useRef(null);
+  const durationSpan = Math.max(20, Math.ceil(totalDuration + 6));
+  const trackWidth = Math.max(760, Math.round(durationSpan * pxPerSec));
+
+  const seekFromPointer = (e) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const x = e.clientX - rect.left + el.scrollLeft;
+    onSeek(Math.max(0, Math.min(durationSpan, x / pxPerSec)));
+  };
+
+  const startDragClip = (e, clip, mode) => {
+    e.stopPropagation();
+    onSelectClip(clip.id);
+    const startX = e.clientX;
+    const origStart = clip.start;
+    const origDur = clip.duration;
+    const origOffset = clip.mediaOffset || 0;
+
+    const onMove = (ev) => {
+      const dxSec = (ev.clientX - startX) / pxPerSec;
+      if (mode === "move") {
+        onMoveClip(clip.id, Math.max(0, Number((origStart + dxSec).toFixed(2))));
+      } else if (mode === "trim-right") {
+        onTrimClip(clip.id, origStart, Math.max(0.5, Number((origDur + dxSec).toFixed(2))), origOffset);
+      } else if (mode === "trim-left") {
+        const clampedDx = Math.max(-origStart, Math.min(origDur - 0.5, dxSec));
+        onTrimClip(
+          clip.id,
+          Number((origStart + clampedDx).toFixed(2)),
+          Number((origDur - clampedDx).toFixed(2)),
+          Math.max(0, Number((origOffset + clampedDx).toFixed(2)))
+        );
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  // Ruler ticks every 2s or 5s depending on zoom
+  const tickStep = pxPerSec >= 35 ? 2 : 5;
+  const ticks = [];
+  for (let t = 0; t <= durationSpan; t += tickStep) ticks.push(t);
+
+  return (
+    <section className="shrink-0 h-[235px] border-t border-cyan-500/20 bg-[#060b19]/95 flex flex-col select-none">
+      {/* Timeline Toolbar */}
+      <div className="h-9 shrink-0 px-3 border-b border-slate-800/90 flex items-center justify-between gap-2 text-[11px]">
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            disabled={!selectedClipId}
+            onClick={onSplitSelected}
+            title="Cắt đôi clip tại vị trí Playhead (S)"
+            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-semibold disabled:opacity-35"
+          >
+            <Scissors className="w-3.5 h-3.5" /> Cắt (Split)
+          </button>
+          <button
+            type="button"
+            disabled={!selectedClipId}
+            onClick={onDuplicateSelected}
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-35"
+          >
+            <Copy className="w-3.5 h-3.5" /> Nhân bản
+          </button>
+          <button
+            type="button"
+            disabled={!selectedClipId}
+            onClick={onDeleteSelected}
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-rose-950 border border-slate-700 text-rose-300 disabled:opacity-35"
+          >
+            <Trash2 className="w-3.5 h-3.5" /> Xóa
+          </button>
+          {canLosslessCut && (
+            <button
+              type="button"
+              onClick={onLosslessCutSelected}
+              title="Cắt & xuất nhanh đoạn clip này không render lại bằng FFmpeg -c copy (LosslessCut)"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-amber-500/15 border border-amber-400/45 text-amber-200 hover:bg-amber-500/25 font-semibold"
+            >
+              ⚡ LosslessCut (FFmpeg)
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-slate-400">
+          <span className="text-cyan-300 font-bold tabular-nums">{fmt(playheadSec)}</span>
+          <span>/</span>
+          <span className="tabular-nums">{fmt(totalDuration)}</span>
+          <div className="flex items-center gap-1 ml-2">
+            <button
+              type="button"
+              onClick={() => onZoomChange(Math.max(16, pxPerSec - 8))}
+              className="p-1 rounded hover:bg-slate-800 text-slate-300"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+            <input
+              type="range"
+              min="16"
+              max="80"
+              step="4"
+              value={pxPerSec}
+              onChange={(e) => onZoomChange(parseInt(e.target.value, 10))}
+              className="w-20 accent-cyan-400 h-1"
+            />
+            <button
+              type="button"
+              onClick={() => onZoomChange(Math.min(80, pxPerSec + 8))}
+              className="p-1 rounded hover:bg-slate-800 text-slate-300"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Multi-Track Body */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
+        {/* Track Labels Column */}
+        <div className="w-36 shrink-0 border-r border-slate-800 bg-[#080f21] flex flex-col">
+          <div className="h-6 border-b border-slate-800/80 px-2 flex items-center text-[10px] font-bold text-slate-500">
+            TRACKS (5)
+          </div>
+          {TRACKS.map((tr) => {
+            const Icon = tr.icon;
+            return (
+              <div
+                key={tr.id}
+                className="flex-1 border-b border-slate-800/60 px-2 flex items-center gap-1.5 text-[10px] font-semibold text-slate-300 truncate"
+              >
+                <Icon className="w-3 h-3 text-cyan-400 shrink-0" />
+                <span className="truncate">{tr.label}</span>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Scrollable Ruler + Track Lanes + Playhead */}
+        <div ref={scrollRef} className="flex-1 overflow-x-auto overflow-y-hidden relative bg-[#040814]">
+          <div style={{ width: `${trackWidth}px` }} className="h-full flex flex-col relative">
+            {/* Time Ruler */}
+            <div
+              onPointerDown={seekFromPointer}
+              className="h-6 border-b border-slate-800/80 relative cursor-pointer bg-slate-950/80"
+            >
+              {ticks.map((t) => (
+                <div
+                  key={t}
+                  style={{ left: `${t * pxPerSec}px` }}
+                  className="absolute top-0 bottom-0 border-l border-slate-700/70 pl-1 text-[9px] text-slate-400 tabular-nums flex items-center"
+                >
+                  {fmt(t)}
+                </div>
+              ))}
+            </div>
+
+            {/* 5 Track Lanes */}
+            {TRACKS.map((tr) => {
+              const laneClips = tr.id === "subtitle" ? [] : clips.filter((c) => c.track === tr.id);
+              return (
+                <div
+                  key={tr.id}
+                  onPointerDown={seekFromPointer}
+                  className="flex-1 border-b border-slate-800/50 relative"
+                >
+                  {tr.id === "subtitle"
+                    ? (subtitleCues || []).map((cue) => {
+                        const left = (cue.start_ms / 1000) * pxPerSec;
+                        const w = Math.max(18, ((cue.end_ms - cue.start_ms) / 1000) * pxPerSec);
+                        return (
+                          <div
+                            key={cue.id}
+                            style={{ left: `${left}px`, width: `${w}px` }}
+                            className={`absolute top-1 bottom-1 rounded px-1.5 bg-gradient-to-r ${tr.color} border text-[9px] text-white flex items-center truncate pointer-events-none`}
+                          >
+                            {cue.text}
+                          </div>
+                        );
+                      })
+                    : laneClips.map((clip) => {
+                        const left = clip.start * pxPerSec;
+                        const w = Math.max(24, clip.duration * pxPerSec);
+                        const isSel = clip.id === selectedClipId;
+                        return (
+                          <div
+                            key={clip.id}
+                            onPointerDown={(e) => startDragClip(e, clip, "move")}
+                            style={{ left: `${left}px`, width: `${w}px` }}
+                            className={`absolute top-1 bottom-1 rounded-md bg-gradient-to-r ${tr.color} border cursor-grab active:cursor-grabbing flex items-center px-2 overflow-hidden ${
+                              isSel ? "ring-2 ring-amber-400 border-amber-300 z-10" : ""
+                            }`}
+                          >
+                            {/* Left Trim Handle */}
+                            <div
+                              onPointerDown={(e) => startDragClip(e, clip, "trim-left")}
+                              className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-300/70"
+                            />
+                            <span className="text-[10px] font-bold text-white truncate pointer-events-none">
+                              {clip.name || clip.text || clip.kind}
+                            </span>
+                            {/* Right Trim Handle */}
+                            <div
+                              onPointerDown={(e) => startDragClip(e, clip, "trim-right")}
+                              className="absolute right-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-300/70"
+                            />
+                          </div>
+                        );
+                      })}
+                </div>
+              );
+            })}
+
+            {/* Red/Gold Playhead Line */}
+            <div
+              style={{ left: `${playheadSec * pxPerSec}px` }}
+              className="absolute top-0 bottom-0 w-0.5 bg-amber-400 shadow-[0_0_8px_#fbbf24] pointer-events-none z-20"
+            >
+              <div className="w-3 h-3 -ml-[5px] bg-amber-400 rounded-b-sm" />
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}

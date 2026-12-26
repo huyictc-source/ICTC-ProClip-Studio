@@ -1,0 +1,1332 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  Download,
+  Film,
+  FolderOpen,
+  Layers,
+  Loader2,
+  Maximize2,
+  Mic,
+  Monitor,
+  Music,
+  Pause,
+  Play,
+  Plus,
+  Redo2,
+  RotateCcw,
+  ShieldCheck,
+  Smartphone,
+  Sparkles,
+  Square,
+  Subtitles,
+  Type,
+  Undo2,
+  Upload,
+  Video,
+  Volume2,
+  VolumeX,
+  Wand2,
+} from "lucide-react";
+import { INTRO_TEMPLATES } from "./data/introTemplates";
+import { ChromaKeyProcessor } from "./engine/chromaKeyWebGL";
+import { compositeTimelineFrame } from "./engine/timelineCompositor";
+import {
+  autoAlignScriptToDuration,
+  buildCuesFromWords,
+  estimateCueWords,
+  exportCuesToSrt,
+  parseSrt,
+} from "./utils/subtitleUtils";
+import IntroLibraryPanel from "./components/IntroLibraryPanel";
+import MultiTrackTimeline from "./components/MultiTrackTimeline";
+import InspectorPanel from "./components/InspectorPanel";
+import SubtitleEditorPanel from "./components/SubtitleEditorPanel";
+import LicenseUpdateModal from "./components/LicenseUpdateModal";
+import TopStatusBar from "./components/TopStatusBar";
+
+function base64ToBlob(b64, mime = "audio/mpeg") {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime });
+}
+
+const INITIAL_CLIPS = [
+  {
+    id: "intro-default-1",
+    track: "video",
+    kind: "intro",
+    templateId: INTRO_TEMPLATES[0].id,
+    name: "Intro: Công nghệ AI Cyber",
+    title: "ICTC PROCLIP STUDIO",
+    subtitle: "PHẦN MỀM DỰNG PHIM & INTRO CHUYÊN NGHIỆP",
+    primaryColor: "#22d3ee",
+    accentColor: "#fbbf24",
+    start: 0,
+    duration: 4.5,
+    transition: "fade",
+    scale: 1,
+    opacity: 1,
+    x: 0.5,
+    y: 0.5,
+  },
+];
+
+export default function App() {
+  // App Metadata, License & Auto-Update state
+  const [appInfo, setAppInfo] = useState({ app_name: "ICTC ProClip Studio", version: "1.0.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
+  const [license, setLicense] = useState({ status: "trial", trial_days_left: 7, machine_id: "ICTC-LOADING", can_export_hd: true });
+  const [updateInfo, setUpdateInfo] = useState(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [showLicenseModal, setShowLicenseModal] = useState(false);
+
+  // Project & NLE Timeline State
+  const [aspectRatio, setAspectRatio] = useState("16:9");
+  const [leftTab, setLeftTab] = useState("intro"); // "intro" | "media" | "text" | "subtitles"
+  const [mediaBin, setMediaBin] = useState([]); // [{ id, serverMediaId, name, type, url, duration, width, height, file }]
+  const [clips, setClips] = useState(INITIAL_CLIPS);
+  const [historyPast, setHistoryPast] = useState([]);
+  const [historyFuture, setHistoryFuture] = useState([]);
+  const [selectedClipId, setSelectedClipId] = useState(INITIAL_CLIPS[0].id);
+  const [pxPerSec, setPxPerSec] = useState(32);
+
+  // Playback & Transport
+  const [playheadSec, setPlayheadSec] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [exportStatus, setExportStatus] = useState("");
+  const [lastExportUrl, setLastExportUrl] = useState("");
+  const [lastExportName, setLastExportName] = useState("ICTC_ProClip_Studio.mp4");
+  const [volume, setVolume] = useState(0.9);
+  const [muted, setMuted] = useState(false);
+
+  // AI Voiceover (Edge-TTS) + Whisper + Subtitles
+  const [ttsScript, setTtsScript] = useState(
+    "Chào mừng đến với ICTC ProClip Studio. Phần mềm dựng phim chuyên nghiệp tích hợp thư viện Intro, Timeline đa track, tách phụ đề Whisper AI và xuất video MP4 tốc độ cao."
+  );
+  const [ttsVoice, setTtsVoice] = useState("vi-VN-NamMinhNeural");
+  const [ttsRate, setTtsRate] = useState("+0%");
+  const [isBusyAI, setIsBusyAI] = useState(false);
+  const [whisperModel, setWhisperModel] = useState("base");
+
+  const [subtitleCues, setSubtitleCues] = useState([]);
+  const [subStyle, setSubStyle] = useState("karaoke");
+  const [subPosition, setSubPosition] = useState("bottom");
+  const [subFontScale, setSubFontScale] = useState(1.0);
+  const [subOffsetMs, setSubOffsetMs] = useState(0);
+  const [subPosXY, setSubPosXY] = useState({ x: 0.5, y: 0.89 });
+
+  // Stage feedback & notifications
+  const [statusText, setStatusText] = useState("Sẵn sàng • ICTC ProClip Studio v1.0.0");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [notifications, setNotifications] = useState([]);
+
+  // Refs for 60fps NLE engine
+  const canvasRef = useRef(null);
+  const stageRef = useRef(null);
+  const chromaKeyRef = useRef(null);
+  const mediaElementsRef = useRef(new Map());
+  const logoImagesRef = useRef(new Map());
+  const hitBoxesRef = useRef({});
+  const fpsRef = useRef(60);
+
+  const playheadRef = useRef(0);
+  const isPlayingRef = useRef(false);
+  const clipsRef = useRef(clips);
+  const subtitleCuesRef = useRef(subtitleCues);
+  const subConfigRef = useRef({});
+  const dragCanvasRef = useRef(null);
+
+  // Web Audio mix bus for clean MP4/WebM recording of all video & audio clips
+  const audioCtxRef = useRef(null);
+  const mediaDestRef = useRef(null);
+  const connectedMediaAudioRef = useRef(new WeakSet());
+
+  const totalDuration = useMemo(() => {
+    const maxClip = clips.reduce((acc, c) => Math.max(acc, c.start + c.duration), 0);
+    const maxSub = subtitleCues.reduce((acc, s) => Math.max(acc, s.end_ms / 1000), 0);
+    return Math.max(5, Number(Math.max(maxClip, maxSub).toFixed(2)));
+  }, [clips, subtitleCues]);
+  const totalDurationRef = useRef(totalDuration);
+  totalDurationRef.current = totalDuration;
+
+  clipsRef.current = clips;
+  subtitleCuesRef.current = subtitleCues;
+  subConfigRef.current = {
+    style: subStyle,
+    fontScale: subFontScale,
+    offsetMs: subOffsetMs,
+    x: subPosXY.x,
+    y: subPosition === "top" ? 0.11 : subPosition === "middle" ? 0.5 : subPosXY.y,
+    visible: true,
+  };
+
+  // Load app version, license status, and auto-check GitHub Releases on mount
+  const checkUpdates = useCallback(async () => {
+    setIsCheckingUpdate(true);
+    try {
+      const res = await fetch("/api/app/update-check");
+      if (res.ok) setUpdateInfo(await res.json());
+    } catch {} finally {
+      setIsCheckingUpdate(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    fetch("/api/app/info")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.app) setAppInfo(d.app);
+        if (d?.license) setLicense(d.license);
+      })
+      .catch(() => {});
+    checkUpdates();
+  }, [checkUpdates]);
+
+  useEffect(() => {
+    if (!statusText) return;
+    const time = new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    setNotifications((prev) => [...prev.slice(-7), { id: `${Date.now()}-${Math.random()}`, text: statusText, time }]);
+  }, [statusText]);
+
+  // Undo / Redo helpers
+  const commitClips = useCallback((updater) => {
+    setClips((prev) => {
+      const next = typeof updater === "function" ? updater(prev) : updater;
+      setHistoryPast((h) => [...h.slice(-24), prev]);
+      setHistoryFuture([]);
+      return next;
+    });
+  }, []);
+
+  const handleUndo = () => {
+    if (!historyPast.length) return;
+    const prev = historyPast[historyPast.length - 1];
+    setHistoryPast((h) => h.slice(0, -1));
+    setHistoryFuture((f) => [clips, ...f]);
+    setClips(prev);
+  };
+
+  const handleRedo = () => {
+    if (!historyFuture.length) return;
+    const next = historyFuture[0];
+    setHistoryFuture((f) => f.slice(1));
+    setHistoryPast((h) => [...h, clips]);
+    setClips(next);
+  };
+
+  // Sync HTML5 video/audio elements to timeline playhead
+  const syncMediaToPlayhead = useCallback(
+    (tSec, playing, forceSeek = false) => {
+      const activeIds = new Set();
+      for (const clip of clipsRef.current) {
+        if (!clip.mediaId) continue;
+        const el = mediaElementsRef.current.get(clip.mediaId);
+        if (!el || !(el instanceof HTMLMediaElement)) continue;
+
+        const inRange = tSec >= clip.start && tSec < clip.start + clip.duration;
+        if (inRange) {
+          activeIds.add(clip.mediaId);
+          const targetMediaTime = Math.max(0, tSec - clip.start + (clip.mediaOffset || 0));
+          const drift = Math.abs((el.currentTime || 0) - targetMediaTime);
+          if (forceSeek || drift > 0.25) {
+            try {
+              el.currentTime = Math.min(el.duration || targetMediaTime, targetMediaTime);
+            } catch {}
+          }
+          el.volume = muted ? 0 : Math.max(0, Math.min(1, (clip.volume ?? 1) * volume));
+          if (playing) {
+            if (el.paused) el.play().catch(() => {});
+          } else if (!el.paused) {
+            el.pause();
+          }
+        }
+      }
+      // Pause inactive media elements
+      for (const [mid, el] of mediaElementsRef.current.entries()) {
+        if (el instanceof HTMLMediaElement && !activeIds.has(mid) && !el.paused) {
+          el.pause();
+        }
+      }
+    },
+    [muted, volume]
+  );
+
+  // Main 60fps Master Render Loop
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return undefined;
+    canvas.width = aspectRatio === "9:16" ? 720 : 1280;
+    canvas.height = aspectRatio === "9:16" ? 1280 : 720;
+    if (!chromaKeyRef.current) chromaKeyRef.current = new ChromaKeyProcessor();
+
+    let rafId = 0;
+    let lastNow = performance.now();
+    let uiSyncAcc = 0;
+    let fpsFrames = 0;
+    let fpsLast = lastNow;
+
+    const loop = (now) => {
+      rafId = requestAnimationFrame(loop);
+      const dt = Math.min(0.05, Math.max(0, (now - lastNow) / 1000));
+      lastNow = now;
+
+      fpsFrames++;
+      if (now - fpsLast >= 500) {
+        fpsRef.current = Math.round((fpsFrames * 1000) / (now - fpsLast));
+        fpsFrames = 0;
+        fpsLast = now;
+      }
+
+      if (isPlayingRef.current) {
+        playheadRef.current += dt;
+        if (playheadRef.current >= totalDurationRef.current) {
+          playheadRef.current = totalDurationRef.current;
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          setPlayheadSec(totalDurationRef.current);
+          syncMediaToPlayhead(playheadRef.current, false, false);
+        } else {
+          syncMediaToPlayhead(playheadRef.current, true, false);
+          uiSyncAcc += dt;
+          if (uiSyncAcc >= 0.08) {
+            uiSyncAcc = 0;
+            setPlayheadSec(playheadRef.current);
+          }
+        }
+      }
+
+      compositeTimelineFrame(canvas, {
+        clips: clipsRef.current,
+        playheadSec: playheadRef.current,
+        mediaElementsMap: mediaElementsRef.current,
+        logoImagesMap: logoImagesRef.current,
+        chromaKey: chromaKeyRef.current,
+        subtitleCues: subtitleCuesRef.current,
+        subConfig: subConfigRef.current,
+        hitBoxes: hitBoxesRef.current,
+      });
+    };
+
+    rafId = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(rafId);
+  }, [aspectRatio, syncMediaToPlayhead]);
+
+  const handleSeek = useCallback(
+    (sec) => {
+      const clamped = Math.max(0, Math.min(totalDurationRef.current, sec));
+      playheadRef.current = clamped;
+      setPlayheadSec(clamped);
+      syncMediaToPlayhead(clamped, isPlayingRef.current, true);
+    },
+    [syncMediaToPlayhead]
+  );
+
+  const togglePlay = () => {
+    if (isPlayingRef.current) {
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      syncMediaToPlayhead(playheadRef.current, false, false);
+    } else {
+      if (playheadRef.current >= totalDuration - 0.05) {
+        playheadRef.current = 0;
+        setPlayheadSec(0);
+      }
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      syncMediaToPlayhead(playheadRef.current, true, true);
+    }
+  };
+
+  // Insert Intro from 8-Template Library
+  const handleInsertIntro = (introCfg) => {
+    if (introCfg.logoUrl && !logoImagesRef.current.has(introCfg.logoUrl)) {
+      const img = new Image();
+      img.src = introCfg.logoUrl;
+      logoImagesRef.current.set(introCfg.logoUrl, img);
+    }
+    const newClip = {
+      id: `intro-${Date.now()}`,
+      track: "video",
+      kind: "intro",
+      ...introCfg,
+      start: 0,
+      transition: "fade",
+      scale: 1,
+      opacity: 1,
+      x: 0.5,
+      y: 0.5,
+    };
+    commitClips((prev) => {
+      // Shift existing Track 1 clips right so Intro opens cleanly at 00:00
+      const shifted = prev.map((c) => (c.track === "video" ? { ...c, start: Number((c.start + introCfg.duration).toFixed(2)) } : c));
+      return [newClip, ...shifted];
+    });
+    setSelectedClipId(newClip.id);
+    handleSeek(0);
+    setStatusText(`✅ Đã chèn ${introCfg.name} (${introCfg.duration}s) vào đầu Timeline.`);
+  };
+
+  // Upload Media (Video / Image / Audio / MC Overlay) -> registers in Media Bin + uploads to FFmpeg backend
+  const handleUploadMedia = async (e) => {
+    const files = Array.from(e.target.files || []);
+    if (!files.length) return;
+    setErrorMsg("");
+
+    for (const file of files) {
+      const localUrl = URL.createObjectURL(file);
+      const id = `media-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const isVideo = file.type.startsWith("video/");
+      const isAudio = file.type.startsWith("audio/");
+      const kind = isVideo ? "video" : isAudio ? "audio" : "image";
+
+      // Create playable HTML element immediately
+      let el;
+      let dur = 5;
+      let w = 1280;
+      let h = 720;
+
+      if (isVideo || isAudio) {
+        el = document.createElement(isVideo ? "video" : "audio");
+        el.src = localUrl;
+        el.preload = "auto";
+        el.crossOrigin = "anonymous";
+        if (isVideo) el.playsInline = true;
+        await new Promise((resolve) => {
+          el.onloadedmetadata = () => {
+            dur = Number((el.duration || 8).toFixed(2));
+            if (isVideo) {
+              w = el.videoWidth || 1280;
+              h = el.videoHeight || 720;
+            }
+            resolve();
+          };
+          el.onerror = resolve;
+        });
+      } else {
+        el = new Image();
+        el.src = localUrl;
+        await new Promise((resolve) => {
+          el.onload = () => {
+            w = el.naturalWidth || 1280;
+            h = el.naturalHeight || 720;
+            resolve();
+          };
+          el.onerror = resolve;
+        });
+      }
+
+      mediaElementsRef.current.set(id, el);
+
+      // Upload to local FFmpeg backend in background for LosslessCut support
+      let serverMediaId = "";
+      try {
+        const form = new FormData();
+        form.append("file", file);
+        const up = await fetch("/api/media/upload", { method: "POST", body: form });
+        if (up.ok) {
+          const data = await up.json();
+          serverMediaId = data.media_id || "";
+        }
+      } catch {}
+
+      const item = { id, serverMediaId, name: file.name, kind, url: localUrl, duration: dur, width: w, height: h, file };
+      setMediaBin((prev) => [item, ...prev]);
+
+      // Auto-add first uploaded video onto Track 1 right after existing clips
+      const targetTrack = isAudio ? "audio" : "video";
+      const endOfTrack = clipsRef.current
+        .filter((c) => c.track === targetTrack)
+        .reduce((acc, c) => Math.max(acc, c.start + c.duration), 0);
+
+      const clip = {
+        id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        track: targetTrack,
+        kind,
+        mediaId: id,
+        serverMediaId,
+        name: file.name,
+        start: Number(endOfTrack.toFixed(2)),
+        duration: dur,
+        mediaOffset: 0,
+        scale: 1,
+        opacity: 1,
+        x: 0.5,
+        y: 0.5,
+        fit: "contain",
+        volume: 1,
+        transition: "fade",
+      };
+      commitClips((prev) => [...prev, clip]);
+      setSelectedClipId(clip.id);
+      setStatusText(`✅ Đã thêm ${file.name} vào Timeline (${targetTrack.toUpperCase()}).`);
+    }
+    e.target.value = "";
+  };
+
+  const addMediaToTrack = (item, track) => {
+    const endOfTrack = clipsRef.current
+      .filter((c) => c.track === track)
+      .reduce((acc, c) => Math.max(acc, c.start + c.duration), 0);
+
+    const clip = {
+      id: `clip-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+      track,
+      kind: item.kind,
+      mediaId: item.id,
+      serverMediaId: item.serverMediaId,
+      name: item.name,
+      start: Number((track === "overlay" ? playheadRef.current : endOfTrack).toFixed(2)),
+      duration: item.duration || 5,
+      mediaOffset: 0,
+      scale: track === "overlay" ? 0.85 : 1,
+      opacity: 1,
+      x: track === "overlay" ? 0.82 : 0.5,
+      y: track === "overlay" ? 0.72 : 0.5,
+      fit: "contain",
+      volume: 1,
+      transition: "fade",
+      chromaKey: track === "overlay" ? { enabled: false, keyColor: "#00b140", similarity: 0.36, smoothness: 0.14 } : undefined,
+    };
+    commitClips((prev) => [...prev, clip]);
+    setSelectedClipId(clip.id);
+    setStatusText(`Đã chèn ${item.name} vào ${track.toUpperCase()}.`);
+  };
+
+  // Add Text / Lower-Third to Track 3
+  const handleAddTextClip = (style) => {
+    const clip = {
+      id: `txt-${Date.now()}`,
+      track: "text",
+      kind: "text",
+      style,
+      name: style === "lower-third" ? "Lower-Third HUD" : "Tiêu đề động",
+      text: style === "lower-third" ? "ICTC PROCLIP STUDIO" : "TIÊU ĐỀ NỔI BẬT",
+      subtext: style === "lower-third" ? "Trình dựng phim chuyên nghiệp • 60FPS" : "",
+      color: "#ffffff",
+      accentColor: "#22d3ee",
+      start: Number(playheadRef.current.toFixed(2)),
+      duration: 4,
+      x: 0.5,
+      y: style === "lower-third" ? 0.78 : 0.18,
+      scale: 1,
+      opacity: 1,
+      transition: "fade",
+    };
+    commitClips((prev) => [...prev, clip]);
+    setSelectedClipId(clip.id);
+  };
+
+  // Generate Vietnamese Voiceover via Edge-TTS -> Track 5 + Word-Synced Subtitles -> Track 4
+  const handleGenerateTTS = async () => {
+    if (!ttsScript.trim()) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("🎙️ Đang tạo giọng đọc tiếng Việt Edge-TTS + phụ đề từng từ...");
+    try {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: ttsScript, voice: ttsVoice, rate: ttsRate, scene_id: "nle-voice" }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Lỗi tạo giọng đọc Edge-TTS.");
+
+      const blob = base64ToBlob(data.audio_base64, data.mime_type || "audio/mpeg");
+      const url = URL.createObjectURL(blob);
+      const id = `tts-${Date.now()}`;
+      const audioEl = new Audio(url);
+      audioEl.preload = "auto";
+      await new Promise((r) => {
+        audioEl.onloadedmetadata = r;
+        audioEl.onerror = r;
+      });
+      const dur = Number((audioEl.duration || data.duration_ms / 1000 || 5).toFixed(2));
+      mediaElementsRef.current.set(id, audioEl);
+
+      const startAt = Number(playheadRef.current.toFixed(2));
+      const clip = {
+        id: `aud-${Date.now()}`,
+        track: "audio",
+        kind: "audio",
+        mediaId: id,
+        name: `Giọng AI (${ttsVoice.includes("HoaiMy") ? "Hoài My" : "Nam Minh"})`,
+        start: startAt,
+        duration: dur,
+        mediaOffset: 0,
+        volume: 1,
+      };
+      commitClips((prev) => [...prev, clip]);
+
+      // Shift word timestamps by startAt so subtitles sync cleanly with the timeline position!
+      const shiftedWords = (data.words || []).map((w) => ({
+        ...w,
+        start_ms: w.start_ms + startAt * 1000,
+        end_ms: w.end_ms + startAt * 1000,
+      }));
+      const newCues = buildCuesFromWords(shiftedWords, aspectRatio === "9:16" ? 7 : 10);
+      setSubtitleCues((prev) => [...prev, ...newCues].sort((a, b) => a.start_ms - b.start_ms));
+      setStatusText(`✅ Đã thêm giọng đọc AI (${dur}s) & ${newCues.length} câu phụ đề khớp từng từ!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // Offline Whisper Transcription from any video/audio in Media Bin
+  const handleTranscribeMedia = async (item) => {
+    if (!item?.file) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText(`🎙️ Whisper AI đang tách phụ đề tiếng Việt từ ${item.name}...`);
+    try {
+      const form = new FormData();
+      form.append("file", item.file);
+      form.append("language", "vi");
+      form.append("model_size", whisperModel);
+      const res = await fetch("/api/transcribe", { method: "POST", body: form });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể nhận diện giọng nói.");
+
+      // Align timestamps to where this media sits on Track 1 (if placed)
+      const placed = clipsRef.current.find((c) => c.mediaId === item.id);
+      const offsetMs = placed ? placed.start * 1000 : 0;
+      const shiftedWords = (data.words || []).map((w) => ({
+        ...w,
+        start_ms: w.start_ms + offsetMs,
+        end_ms: w.end_ms + offsetMs,
+      }));
+      const built = shiftedWords.length ? buildCuesFromWords(shiftedWords, aspectRatio === "9:16" ? 7 : 10) : data.cues || [];
+      setSubtitleCues(built);
+      setLeftTab("subtitles");
+      setStatusText(`✅ Whisper đã tự động tạo ${built.length} câu phụ đề từ ${item.name}!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // Timeline Clip Operations: Move, Trim, Split, Duplicate, Delete, LosslessCut
+  const handleUpdateClip = useCallback((id, patch) => {
+    setClips((prev) => prev.map((c) => (c.id === id ? { ...c, ...patch } : c)));
+  }, []);
+
+  const handleMoveClip = useCallback((id, newStart) => {
+    setClips((prev) => prev.map((c) => (c.id === id ? { ...c, start: newStart } : c)));
+  }, []);
+
+  const handleTrimClip = useCallback((id, newStart, newDuration, newOffset) => {
+    setClips((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, start: newStart, duration: newDuration, mediaOffset: newOffset } : c))
+    );
+  }, []);
+
+  const handleSplitSelected = () => {
+    const target = clips.find((c) => c.id === selectedClipId);
+    if (!target) return;
+    const t = playheadRef.current;
+    if (t <= target.start + 0.25 || t >= target.start + target.duration - 0.25) {
+      setStatusText("Di chuyển Playhead vào giữa clip cần cắt rồi bấm Cắt (Split).");
+      return;
+    }
+    const leftDur = Number((t - target.start).toFixed(2));
+    const rightDur = Number((target.duration - leftDur).toFixed(2));
+    const rightClip = {
+      ...target,
+      id: `${target.kind}-${Date.now()}`,
+      start: Number(t.toFixed(2)),
+      duration: rightDur,
+      mediaOffset: Number(((target.mediaOffset || 0) + leftDur).toFixed(2)),
+      name: `${target.name} (2)`,
+    };
+    commitClips((prev) => prev.flatMap((c) => (c.id === target.id ? [{ ...c, duration: leftDur }, rightClip] : [c])));
+    setSelectedClipId(rightClip.id);
+    setStatusText(`✂️ Đã cắt đôi clip tại ${t.toFixed(1)}s.`);
+  };
+
+  const handleDuplicateSelected = () => {
+    const target = clips.find((c) => c.id === selectedClipId);
+    if (!target) return;
+    const dup = {
+      ...target,
+      id: `${target.kind}-${Date.now()}`,
+      start: Number((target.start + target.duration).toFixed(2)),
+      name: `${target.name} (Copy)`,
+    };
+    commitClips((prev) => [...prev, dup]);
+    setSelectedClipId(dup.id);
+  };
+
+  const handleDeleteSelected = () => {
+    if (!selectedClipId) return;
+    commitClips((prev) => prev.filter((c) => c.id !== selectedClipId));
+    setSelectedClipId(null);
+  };
+
+  // LosslessCut FFmpeg instant export (-c copy, zero quality loss)
+  const handleLosslessCutSelected = async () => {
+    const target = clips.find((c) => c.id === selectedClipId);
+    if (!target?.serverMediaId) return;
+    setErrorMsg("");
+    setIsExporting(true);
+    setExportStatus("⚡ FFmpeg LosslessCut đang cắt trực tiếp (không render lại)...");
+    try {
+      const startSec = target.mediaOffset || 0;
+      const endSec = startSec + target.duration;
+      const res = await fetch("/api/export/lossless-cut", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ media_id: target.serverMediaId, start_sec: startSec, end_sec: endSec }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "LosslessCut thất bại.");
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const fname = `ICTC_LosslessCut_${Date.now()}.mp4`;
+      setLastExportUrl(url);
+      setLastExportName(fname);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      a.click();
+      setStatusText(`✅ Đã cắt nhanh LosslessCut (${target.duration.toFixed(1)}s) giữ 100% chất lượng gốc!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsExporting(false);
+      setExportStatus("");
+    }
+  };
+
+  // Full Project Export (Canvas 60fps + Audio Mix -> Optional FFmpeg Hardware MP4 H.264 transcode)
+  const handleExportProject = async (toMp4ViaFFmpeg = true) => {
+    if (!license?.can_export_hd) {
+      setShowLicenseModal(true);
+      return;
+    }
+    setErrorMsg("");
+    setLastExportUrl("");
+    setIsExporting(true);
+    setExportStatus("🔴 Đang ghi hình Timeline 60fps...");
+
+    try {
+      if (!audioCtxRef.current) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        const ctx = new AC();
+        const dest = ctx.createMediaStreamDestination();
+        audioCtxRef.current = ctx;
+        mediaDestRef.current = dest;
+      }
+      if (audioCtxRef.current.state === "suspended") await audioCtxRef.current.resume();
+
+      // Tap all HTMLMediaElements into Web Audio destination
+      for (const el of mediaElementsRef.current.values()) {
+        if (el instanceof HTMLMediaElement && !connectedMediaAudioRef.current.has(el)) {
+          try {
+            const src = audioCtxRef.current.createMediaElementSource(el);
+            src.connect(audioCtxRef.current.destination);
+            src.connect(mediaDestRef.current);
+            connectedMediaAudioRef.current.add(el);
+          } catch {}
+        }
+      }
+
+      const canvasStream = canvasRef.current.captureStream(60);
+      const audioTracks = mediaDestRef.current.stream.getAudioTracks();
+      const stream = new MediaStream([...canvasStream.getVideoTracks(), ...audioTracks]);
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp9,opus")
+        ? "video/webm;codecs=vp9,opus"
+        : "video/webm";
+
+      const chunks = [];
+      const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 12_000_000, audioBitsPerSecond: 192_000 });
+      rec.ondataavailable = (ev) => {
+        if (ev.data?.size > 0) chunks.push(ev.data);
+      };
+
+      const donePromise = new Promise((resolve) => {
+        rec.onstop = () => resolve(new Blob(chunks, { type: mime }));
+      });
+
+      // Play from 0 to totalDuration
+      playheadRef.current = 0;
+      setPlayheadSec(0);
+      isPlayingRef.current = true;
+      setIsPlaying(true);
+      syncMediaToPlayhead(0, true, true);
+      rec.start(250);
+
+      await new Promise((resolve) => {
+        const check = setInterval(() => {
+          if (!isPlayingRef.current || playheadRef.current >= totalDurationRef.current - 0.05) {
+            clearInterval(check);
+            resolve();
+          }
+        }, 120);
+      });
+
+      rec.stop();
+      const rawBlob = await donePromise;
+
+      if (toMp4ViaFFmpeg) {
+        setExportStatus("⚙️ FFmpeg đang đóng gói MP4 H.264 (h264_amf / libx264)...");
+        const form = new FormData();
+        form.append("file", rawBlob, "timeline_capture.webm");
+        form.append("fps", "60");
+        const res = await fetch("/api/export/mp4", { method: "POST", body: form });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          throw new Error(err.detail || "FFmpeg xuất MP4 thất bại.");
+        }
+        const enc = res.headers.get("X-FFmpeg-Encoder") || "h264";
+        const mp4Blob = await res.blob();
+        const url = URL.createObjectURL(mp4Blob);
+        const fname = `ICTC_ProClip_${aspectRatio.replace(":", "x")}_${Date.now()}.mp4`;
+        setLastExportUrl(url);
+        setLastExportName(fname);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fname;
+        a.click();
+        setStatusText(`✅ Đã xuất MP4 H.264 (${enc}) thành công — không Watermark!`);
+      } else {
+        const url = URL.createObjectURL(rawBlob);
+        const fname = `ICTC_ProClip_${aspectRatio.replace(":", "x")}_${Date.now()}.webm`;
+        setLastExportUrl(url);
+        setLastExportName(fname);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = fname;
+        a.click();
+        setStatusText("✅ Đã xuất WebM 60fps thành công!");
+      }
+    } catch (e) {
+      setErrorMsg(e.message || "Lỗi xuất video.");
+    } finally {
+      isPlayingRef.current = false;
+      setIsPlaying(false);
+      setIsExporting(false);
+      setExportStatus("");
+    }
+  };
+
+  // Direct pointer drag-to-move on Preview Canvas for selected clip or subtitle
+  const handleCanvasPointerDown = (e) => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+
+    // Hit-test topmost active layer
+    const entries = Object.entries(hitBoxesRef.current).reverse();
+    const hit = entries.find(([, b]) => nx >= b.x && nx <= b.x + b.w && ny >= b.y && ny <= b.y + b.h);
+    if (!hit) return;
+    const [hitId] = hit;
+    if (hitId === "__subtitle__") {
+      dragCanvasRef.current = { id: "__subtitle__", sx: e.clientX, sy: e.clientY, ox: subPosXY.x, oy: subPosXY.y };
+      return;
+    }
+    const target = clipsRef.current.find((c) => c.id === hitId);
+    if (!target) return;
+    setSelectedClipId(hitId);
+    if (target.kind === "intro") return;
+    dragCanvasRef.current = { id: hitId, sx: e.clientX, sy: e.clientY, ox: target.x ?? 0.5, oy: target.y ?? 0.5 };
+  };
+
+  useEffect(() => {
+    const onMove = (e) => {
+      const d = dragCanvasRef.current;
+      const rect = canvasRef.current?.getBoundingClientRect();
+      if (!d || !rect) return;
+      const dx = (e.clientX - d.sx) / rect.width;
+      const dy = (e.clientY - d.sy) / rect.height;
+      const nx = Math.max(0.05, Math.min(0.95, d.ox + dx));
+      const ny = Math.max(0.05, Math.min(0.95, d.oy + dy));
+      if (d.id === "__subtitle__") {
+        setSubPosXY({ x: nx, y: ny });
+      } else {
+        handleUpdateClip(d.id, { x: nx, y: ny });
+      }
+    };
+    const onUp = () => {
+      dragCanvasRef.current = null;
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+  }, [handleUpdateClip]);
+
+  const selectedClip = clips.find((c) => c.id === selectedClipId) || null;
+  const canLosslessCut = Boolean(selectedClip?.serverMediaId && selectedClip?.kind === "video");
+
+  return (
+    <div
+      className="h-screen w-screen bg-[#050914] text-slate-100 flex flex-col overflow-hidden"
+      style={{
+        backgroundImage:
+          "radial-gradient(1200px 600px at 85% -10%, rgba(34,211,238,0.09), transparent 60%), radial-gradient(900px 500px at -10% 110%, rgba(251,191,36,0.06), transparent 60%)",
+      }}
+    >
+      <LicenseUpdateModal
+        open={showLicenseModal}
+        onClose={() => setShowLicenseModal(false)}
+        appInfo={appInfo}
+        license={license}
+        onLicenseChanged={setLicense}
+        updateInfo={updateInfo}
+        onCheckUpdate={checkUpdates}
+        isCheckingUpdate={isCheckingUpdate}
+      />
+
+      {/* TOP PRO NLE HEADER */}
+      <header className="h-13 py-2 shrink-0 border-b border-cyan-500/20 bg-[#081024]/85 backdrop-blur-xl px-4 flex items-center justify-between gap-3 z-40">
+        <div className="flex items-center gap-2.5">
+          <div className="w-8 h-8 rounded-lg gold-glow-btn flex items-center justify-center text-slate-950 font-black text-xs">
+            ICTC
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-sm font-black tracking-wide text-white">{appInfo.app_name}</h1>
+              <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/40 text-[10px] font-bold text-cyan-300">
+                v{appInfo.version}
+              </span>
+            </div>
+            <p className="text-[10px] text-slate-400">
+              Multi-Track NLE • Thư viện Intro • FFmpeg MP4 / LosslessCut • Whisper AI
+            </p>
+          </div>
+        </div>
+
+        {/* Center Quick Aspect & Undo/Redo */}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1 glass-bar p-0.5 rounded-lg text-[11px]">
+            <button
+              type="button"
+              onClick={() => setAspectRatio("16:9")}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold ${
+                aspectRatio === "16:9" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Monitor className="w-3.5 h-3.5" /> 16:9
+            </button>
+            <button
+              type="button"
+              onClick={() => setAspectRatio("9:16")}
+              className={`flex items-center gap-1 px-2.5 py-1 rounded-md font-semibold ${
+                aspectRatio === "9:16" ? "bg-cyan-500 text-slate-950" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Smartphone className="w-3.5 h-3.5" /> 9:16
+            </button>
+          </div>
+
+          <button
+            type="button"
+            disabled={!historyPast.length}
+            onClick={handleUndo}
+            title="Hoàn tác (Undo)"
+            className="p-1.5 rounded-lg glass-bar text-slate-300 hover:text-white disabled:opacity-35"
+          >
+            <Undo2 className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!historyFuture.length}
+            onClick={handleRedo}
+            title="Làm lại (Redo)"
+            className="p-1.5 rounded-lg glass-bar text-slate-300 hover:text-white disabled:opacity-35"
+          >
+            <Redo2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        {/* Right: License/Update + Export MP4 + Status */}
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowLicenseModal(true)}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition ${
+              updateInfo?.has_update
+                ? "bg-emerald-500/20 border-emerald-400 text-emerald-200 animate-pulse"
+                : license?.status === "licensed"
+                  ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-300"
+                  : "bg-amber-500/15 border-amber-400/50 text-amber-200"
+            }`}
+          >
+            <ShieldCheck className="w-3.5 h-3.5" />
+            {updateInfo?.has_update
+              ? `Có bản v${updateInfo.latest_version}!`
+              : license?.status === "licensed"
+                ? "ICTC PRO"
+                : `Dùng thử (${license?.trial_days_left ?? 7} ngày)`}
+          </button>
+
+          <button
+            type="button"
+            disabled={isExporting}
+            onClick={() => handleExportProject(true)}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg gold-glow-btn text-slate-950 text-xs font-black hover:brightness-110 disabled:opacity-50"
+          >
+            {isExporting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Video className="w-3.5 h-3.5" />}
+            Xuất MP4 (FFmpeg)
+          </button>
+
+          <TopStatusBar
+            fpsRef={fpsRef}
+            notifications={notifications}
+            settings={{
+              showFloor: true,
+              setShowFloor: () => {},
+              showHud: true,
+              setShowHud: () => {},
+              showSubs: true,
+              setShowSubs: () => {},
+            }}
+          />
+        </div>
+      </header>
+
+      {/* MIDDLE 3-ZONE WORKSPACE */}
+      <div className="flex-1 grid grid-cols-12 min-h-0">
+        {/* LEFT PANEL: Library (Intro / Media / Text / AI Subtitles) */}
+        <aside className="col-span-3 border-r border-slate-800 bg-[#070d1d]/85 flex flex-col min-h-0">
+          <div className="grid grid-cols-4 border-b border-slate-800 bg-slate-950/70 text-[10px] font-bold">
+            {[
+              { id: "intro", label: "Intro", icon: Sparkles },
+              { id: "media", label: "Media", icon: FolderOpen },
+              { id: "text", label: "Chữ/HUD", icon: Type },
+              { id: "subtitles", label: "Phụ đề", icon: Subtitles },
+            ].map((t) => {
+              const Icon = t.icon;
+              const act = leftTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setLeftTab(t.id)}
+                  className={`py-2.5 flex flex-col items-center gap-1 border-b-2 transition ${
+                    act ? "border-cyan-400 text-cyan-300 bg-cyan-500/10" : "border-transparent text-slate-400 hover:text-white"
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                  <span>{t.label}</span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex-1 overflow-y-auto p-3 space-y-3">
+            {leftTab === "intro" && <IntroLibraryPanel onInsertIntro={handleInsertIntro} />}
+
+            {leftTab === "media" && (
+              <div className="space-y-3">
+                <label className="flex flex-col items-center justify-center gap-1.5 border border-dashed border-cyan-500/45 rounded-xl p-3.5 bg-slate-950/70 hover:border-cyan-400 cursor-pointer text-center">
+                  <Upload className="w-5 h-5 text-cyan-300" />
+                  <span className="text-xs font-bold text-cyan-200">Tải Video / Clip màn hình / MC / Nhạc</span>
+                  <span className="text-[10px] text-slate-400">.mp4, .webm, .mov, .png, .jpg, .mp3, .wav</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="video/*,image/*,audio/*"
+                    onChange={handleUploadMedia}
+                    className="hidden"
+                  />
+                </label>
+
+                <div className="flex items-center justify-between text-[11px] text-slate-400">
+                  <span>Kho Media ({mediaBin.length})</span>
+                  <select
+                    value={whisperModel}
+                    onChange={(e) => setWhisperModel(e.target.value)}
+                    className="rounded bg-slate-950 border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-200"
+                    title="Độ chính xác Whisper"
+                  >
+                    <option value="tiny">Whisper Nhanh</option>
+                    <option value="base">Whisper Chuẩn</option>
+                    <option value="small">Whisper Chính xác</option>
+                  </select>
+                </div>
+
+                <div className="space-y-2">
+                  {mediaBin.map((item) => (
+                    <div key={item.id} className="rounded-lg bg-slate-950/80 border border-slate-800 p-2 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-white truncate">{item.name}</span>
+                        <span className="text-[10px] text-slate-400 shrink-0">{item.duration}s</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1 text-[10px]">
+                        <button
+                          type="button"
+                          onClick={() => addMediaToTrack(item, item.kind === "audio" ? "audio" : "video")}
+                          className="px-2 py-0.5 rounded bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-500/25 font-semibold"
+                        >
+                          + {item.kind === "audio" ? "Track 5 Audio" : "Track 1 Video"}
+                        </button>
+                        {item.kind !== "audio" && (
+                          <button
+                            type="button"
+                            onClick={() => addMediaToTrack(item, "overlay")}
+                            className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/25 font-semibold"
+                          >
+                            + Track 2 MC/Overlay
+                          </button>
+                        )}
+                        {(item.kind === "video" || item.kind === "audio") && (
+                          <button
+                            type="button"
+                            disabled={isBusyAI}
+                            onClick={() => handleTranscribeMedia(item)}
+                            className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-400/35 hover:bg-amber-500/25 font-semibold flex items-center gap-1"
+                          >
+                            <Wand2 className="w-3 h-3" /> Tách phụ đề Whisper
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {leftTab === "text" && (
+              <div className="space-y-2.5">
+                <p className="text-[11px] text-slate-400">Chèn tiêu đề động hoặc bảng tên Lower-Third vào vị trí Playhead trên Track 3:</p>
+                <button
+                  type="button"
+                  onClick={() => handleAddTextClip("title")}
+                  className="w-full p-3 rounded-xl glass-card border text-left space-y-1"
+                >
+                  <p className="text-xs font-bold text-white flex items-center gap-1.5">
+                    <Plus className="w-4 h-4 text-cyan-400" /> Tiêu đề lớn (Kinetic Title)
+                  </p>
+                  <p className="text-[10px] text-slate-400">Chữ đậm phát sáng, kéo thả tự do trên màn hình Preview</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleAddTextClip("lower-third")}
+                  className="w-full p-3 rounded-xl glass-card border text-left space-y-1"
+                >
+                  <p className="text-xs font-bold text-amber-300 flex items-center gap-1.5">
+                    <Plus className="w-4 h-4 text-amber-400" /> Bảng tên / Lower-Third HUD
+                  </p>
+                  <p className="text-[10px] text-slate-400">Khung kính mờ kèm thanh nhấn cyan/vàng chuyên nghiệp</p>
+                </button>
+              </div>
+            )}
+
+            {leftTab === "subtitles" && (
+              <div className="space-y-3">
+                {/* Edge-TTS AI Voiceover + Auto Subtitles */}
+                <div className="rounded-xl bg-slate-950/75 border border-cyan-500/25 p-2.5 space-y-2 text-[11px]">
+                  <span className="font-bold text-cyan-300 flex items-center gap-1.5">
+                    <Mic className="w-3.5 h-3.5" /> Lồng tiếng AI Edge-TTS + Phụ đề tự khớp
+                  </span>
+                  <textarea
+                    rows={3}
+                    value={ttsScript}
+                    onChange={(e) => setTtsScript(e.target.value)}
+                    className="w-full rounded-lg bg-slate-900 border border-slate-700 p-2 text-xs text-white focus:border-cyan-400 outline-none"
+                  />
+                  <div className="grid grid-cols-2 gap-1.5">
+                    <select
+                      value={ttsVoice}
+                      onChange={(e) => setTtsVoice(e.target.value)}
+                      className="rounded bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-white"
+                    >
+                      <option value="vi-VN-NamMinhNeural">Nam Minh (Nam)</option>
+                      <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
+                    </select>
+                    <select
+                      value={ttsRate}
+                      onChange={(e) => setTtsRate(e.target.value)}
+                      className="rounded bg-slate-900 border border-slate-700 px-2 py-1 text-xs text-white"
+                    >
+                      <option value="-10%">Chậm (-10%)</option>
+                      <option value="+0%">Chuẩn (0%)</option>
+                      <option value="+10%">Nhanh (+10%)</option>
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={isBusyAI}
+                    onClick={handleGenerateTTS}
+                    className="w-full py-1.5 rounded-lg bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-black text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
+                  >
+                    {isBusyAI ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
+                    Tạo giọng đọc &amp; Phụ đề vào Timeline
+                  </button>
+                </div>
+
+                <SubtitleEditorPanel
+                  subtitleSource="custom"
+                  onSourceChange={() => {}}
+                  cues={subtitleCues}
+                  onUpdateCue={(id, patch) =>
+                    setSubtitleCues((prev) =>
+                      prev.map((c) => {
+                        if (c.id !== id) return c;
+                        const next = { ...c, ...patch };
+                        next.words = estimateCueWords(next.text, next.start_ms, next.end_ms);
+                        return next;
+                      })
+                    )
+                  }
+                  onAddCue={() =>
+                    setSubtitleCues((prev) => {
+                      const s = prev.length ? prev[prev.length - 1].end_ms + 200 : Math.round(playheadRef.current * 1000);
+                      const e = s + 2800;
+                      const text = "Phụ đề mới...";
+                      return [...prev, { id: `cue-${Date.now()}`, start_ms: s, end_ms: e, text, words: estimateCueWords(text, s, e) }];
+                    })
+                  }
+                  onRemoveCue={(id) => setSubtitleCues((prev) => prev.filter((c) => c.id !== id))}
+                  onAutoAlignFromScript={() => setSubtitleCues(autoAlignScriptToDuration(ttsScript, totalDuration))}
+                  onImportSrt={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    setSubtitleCues(parseSrt(await f.text()));
+                  }}
+                  onExportSrt={() => {
+                    const blob = new Blob([exportCuesToSrt(subtitleCues)], { type: "text/plain;charset=utf-8" });
+                    const a = document.createElement("a");
+                    a.href = URL.createObjectURL(blob);
+                    a.download = `ICTC_Subtitles_${Date.now()}.srt`;
+                    a.click();
+                  }}
+                  subStyle={subStyle}
+                  onSubStyleChange={setSubStyle}
+                  subPosition={subPosition}
+                  onSubPositionChange={setSubPosition}
+                  subFontScale={subFontScale}
+                  onSubFontScaleChange={setSubFontScale}
+                  subOffsetMs={subOffsetMs}
+                  onSubOffsetChange={setSubOffsetMs}
+                  hasClip={mediaBin.length > 0}
+                />
+              </div>
+            )}
+
+            {errorMsg && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-2.5 text-[11px] text-rose-300">
+                ⚠️ {errorMsg}
+              </div>
+            )}
+          </div>
+        </aside>
+
+        {/* CENTER PANEL: Interactive 60fps Canvas Preview */}
+        <main className="col-span-6 bg-[#030712] flex flex-col min-h-0 p-3 gap-2">
+          <div
+            ref={stageRef}
+            className="flex-1 min-h-0 rounded-xl border border-cyan-500/20 bg-slate-950/90 flex items-center justify-center p-2 relative overflow-hidden"
+          >
+            {isExporting && (
+              <div className="absolute inset-0 z-30 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center gap-2">
+                <Loader2 className="w-9 h-9 text-amber-400 animate-spin" />
+                <p className="text-xs font-bold text-amber-200">{exportStatus}</p>
+              </div>
+            )}
+            <canvas
+              ref={canvasRef}
+              onPointerDown={handleCanvasPointerDown}
+              className="max-w-full max-h-full rounded-lg shadow-2xl border border-slate-800 cursor-grab active:cursor-grabbing"
+              style={{ aspectRatio: aspectRatio === "9:16" ? "9 / 16" : "16 / 9" }}
+            />
+          </div>
+
+          {/* Compact Preview Transport Bar */}
+          <div className="shrink-0 glass-bar rounded-xl px-3 py-1.5 flex items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={togglePlay}
+                className="w-8 h-8 rounded-full bg-cyan-500 hover:bg-cyan-400 text-slate-950 flex items-center justify-center shadow"
+              >
+                {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current ml-0.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSeek(0)}
+                title="Về đầu Timeline"
+                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+              <span className="text-[11px] text-slate-300 truncate max-w-[240px]">{statusText}</span>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button type="button" onClick={() => setMuted((m) => !m)} className="text-slate-300 hover:text-cyan-300">
+                {muted || volume === 0 ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+              </button>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={muted ? 0 : volume}
+                onChange={(e) => setVolume(parseFloat(e.target.value))}
+                className="w-16 accent-cyan-400 h-1"
+              />
+              <button
+                type="button"
+                onClick={() => stageRef.current?.requestFullscreen?.().catch(() => {})}
+                className="p-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300"
+              >
+                <Maximize2 className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {lastExportUrl && (
+            <div className="shrink-0 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 flex items-center justify-between text-[11px]">
+              <span className="text-emerald-300 font-semibold flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4" /> Đã xuất thành công: {lastExportName}
+              </span>
+              <a
+                href={lastExportUrl}
+                download={lastExportName}
+                className="flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500 text-slate-950 font-bold"
+              >
+                <Download className="w-3 h-3" /> Tải lại
+              </a>
+            </div>
+          )}
+        </main>
+
+        {/* RIGHT PANEL: Inspector (Color Grading, Transitions, Transform, Chroma-Key) */}
+        <aside className="col-span-3 border-l border-slate-800 bg-[#070d1d]/85 min-h-0 overflow-hidden">
+          <InspectorPanel clip={selectedClip} onUpdate={handleUpdateClip} />
+        </aside>
+      </div>
+
+      {/* BOTTOM: 5-TRACK PRO NLE TIMELINE */}
+      <MultiTrackTimeline
+        clips={clips}
+        subtitleCues={subtitleCues}
+        playheadSec={playheadSec}
+        totalDuration={totalDuration}
+        selectedClipId={selectedClipId}
+        pxPerSec={pxPerSec}
+        onZoomChange={setPxPerSec}
+        onSeek={handleSeek}
+        onSelectClip={setSelectedClipId}
+        onMoveClip={handleMoveClip}
+        onTrimClip={handleTrimClip}
+        onSplitSelected={handleSplitSelected}
+        onDuplicateSelected={handleDuplicateSelected}
+        onDeleteSelected={handleDeleteSelected}
+        onLosslessCutSelected={handleLosslessCutSelected}
+        canLosslessCut={canLosslessCut}
+      />
+    </div>
+  );
+}

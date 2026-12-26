@@ -1,0 +1,16 @@
+# Python / Backend
+backend/.venv/
+backend/__pycache__/
+backend/workspace_media/
+*.pyc
+.env
+
+# Frontend / Node
+frontend/node_modules/
+frontend/dist/
+
+# Local temporary assets
+tpose_mc_tripo3d.jpg
+*.log
+.DS_Store
+Thumbs.db

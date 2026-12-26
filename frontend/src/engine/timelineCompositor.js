@@ -1,0 +1,376 @@
+// ICTC ProClip Studio — 60fps Multi-Track NLE Timeline Compositor
+// Composites all 5 tracks at current Playhead time `playheadSec`:
+//   T1: Intro Templates + Main Video/Image Clips (with Color Grading + Transitions)
+//   T2: Overlay / MC / Logo (with optional WebGL Chroma-Key + drag/scale)
+//   T3: Text / Lower-Third / HUD Callout
+//   T4: Auto-Synced Karaoke Subtitles (Whisper / Edge-TTS / SRT)
+
+import { renderIntroFrame } from "../data/introTemplates";
+import { findActiveSubtitleAt } from "../utils/subtitleUtils";
+
+function recordHitBox(hitBoxes, id, x, y, w, h, width, height) {
+  if (!hitBoxes) return;
+  hitBoxes[id] = {
+    x: Math.max(0, Math.min(1, x / width)),
+    y: Math.max(0, Math.min(1, y / height)),
+    w: Math.max(0.03, Math.min(1, w / width)),
+    h: Math.max(0.03, Math.min(1, h / height)),
+  };
+}
+
+function buildFilterString(color) {
+  if (!color) return "none";
+  const b = color.brightness ?? 100;
+  const c = color.contrast ?? 100;
+  const s = color.saturate ?? 100;
+  const h = color.hue ?? 0;
+  const sep = color.sepia ?? 0;
+  if (b === 100 && c === 100 && s === 100 && h === 0 && sep === 0) return "none";
+  return `brightness(${b}%) contrast(${c}%) saturate(${s}%) hue-rotate(${h}deg) sepia(${sep}%)`;
+}
+
+function drawMediaFitted(ctx, mediaEl, x, y, w, h, fit = "contain") {
+  const mw = mediaEl.videoWidth || mediaEl.naturalWidth || 1280;
+  const mh = mediaEl.videoHeight || mediaEl.naturalHeight || 720;
+  if (!mw || !mh) return;
+  const mr = mw / mh;
+  const br = w / h;
+  let dx = x;
+  let dy = y;
+  let dw = w;
+  let dh = h;
+
+  if (fit === "cover") {
+    if (mr > br) {
+      dw = h * mr;
+      dx = x - (dw - w) / 2;
+    } else {
+      dh = w / mr;
+      dy = y - (dh - h) / 2;
+    }
+  } else {
+    if (mr > br) {
+      dh = w / mr;
+      dy = y + (h - dh) / 2;
+    } else {
+      dw = h * mr;
+      dx = x + (w - dw) / 2;
+    }
+  }
+  ctx.drawImage(mediaEl, dx, dy, dw, dh);
+}
+
+function computeTransition(clip, localSec) {
+  const dur = Math.max(0.2, clip.duration);
+  const tr = clip.transition || "fade";
+  const trDur = Math.min(0.6, dur * 0.25);
+  let alpha = clip.opacity ?? 1;
+  let scale = 1;
+  let offsetX = 0;
+
+  if (tr === "none") return { alpha, scale, offsetX };
+
+  if (localSec < trDur) {
+    const t = localSec / trDur;
+    if (tr === "fade") alpha *= t;
+    else if (tr === "zoom") {
+      alpha *= t;
+      scale = 0.88 + t * 0.12;
+    } else if (tr === "slide") {
+      alpha *= t;
+      offsetX = (1 - t) * 80;
+    }
+  } else if (localSec > dur - trDur) {
+    const t = Math.max(0, (dur - localSec) / trDur);
+    if (tr === "fade" || tr === "zoom" || tr === "slide") alpha *= t;
+  }
+
+  return { alpha, scale, offsetX };
+}
+
+function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
+  const { alpha, scale } = computeTransition(clip, localSec);
+  const isPortrait = height > width;
+  const baseFont = isPortrait ? 34 : 44;
+  const fontSize = Math.round(baseFont * (clip.scale ?? 1) * scale);
+  const cx = (clip.x ?? 0.5) * width;
+  const cy = (clip.y ?? 0.18) * height;
+  const text = clip.text || "TIÊU ĐỀ MỚI";
+  const subtext = clip.subtext || "";
+
+  ctx.save();
+  ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+  ctx.font = `800 ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
+  const textW = Math.min(width * 0.86, ctx.measureText(text).width);
+  const padX = 22;
+  const padY = 14;
+  const boxW = textW + padX * 2;
+  const boxH = fontSize + (subtext ? 26 : 0) + padY * 2;
+  const bx = cx - boxW / 2;
+  const by = cy - boxH / 2;
+
+  if (clip.style === "lower-third") {
+    ctx.fillStyle = "rgba(7, 14, 30, 0.84)";
+    ctx.strokeStyle = clip.accentColor || "#22d3ee";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(bx, by, boxW, boxH, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = clip.accentColor || "#fbbf24";
+    ctx.fillRect(bx, by + 8, 5, boxH - 16);
+  }
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = clip.color || "#ffffff";
+  ctx.shadowColor = "rgba(0,0,0,0.75)";
+  ctx.shadowBlur = 12;
+  ctx.fillText(text, cx, by + padY + fontSize * 0.52, width * 0.86);
+
+  if (subtext) {
+    ctx.shadowBlur = 0;
+    ctx.font = `600 ${Math.max(13, Math.round(fontSize * 0.42))}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.fillStyle = clip.accentColor || "#22d3ee";
+    ctx.fillText(subtext, cx, by + padY + fontSize + 16, width * 0.84);
+  }
+
+  recordHitBox(hitBoxes, clip.id, bx, by, boxW, boxH, width, height);
+  ctx.restore();
+}
+
+function drawSubtitlesTrack(ctx, { width, height, cues, playheadMs, subConfig, hitBoxes }) {
+  if (!cues || !cues.length || subConfig?.visible === false) return;
+  const hit = findActiveSubtitleAt(cues, playheadMs, subConfig?.offsetMs || 0);
+  if (!hit || !hit.words?.length) return;
+
+  const isPortrait = height > width;
+  const fontSize = Math.round((isPortrait ? 24 : 28) * (subConfig?.fontScale || 1.0));
+  const style = subConfig?.style || "karaoke";
+  const maxWidth = width * 0.88;
+
+  ctx.save();
+  ctx.font = `${style === "tiktok" ? "900" : "700"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.textAlign = "left";
+
+  // Wrap into up to 2 balanced lines
+  const lines = [];
+  let cur = [];
+  let curW = 0;
+  const spaceW = ctx.measureText(" ").width;
+  for (const w of hit.words) {
+    const ww = ctx.measureText(w.text).width;
+    if (cur.length > 0 && curW + spaceW + ww > maxWidth - 44 && lines.length < 1) {
+      lines.push(cur);
+      cur = [w];
+      curW = ww;
+    } else {
+      cur.push(w);
+      curW += (cur.length > 1 ? spaceW : 0) + ww;
+    }
+  }
+  if (cur.length) lines.push(cur);
+
+  const lineH = Math.round(fontSize * 1.32);
+  const padX = 24;
+  const padY = 12;
+  const maxLineW = Math.max(...lines.map((ln) => ctx.measureText(ln.map((w) => w.text).join(" ")).width));
+  const boxW = Math.min(maxWidth, maxLineW + padX * 2);
+  const boxH = lines.length * lineH + padY * 2 - 4;
+
+  const anchorX = (subConfig?.x ?? 0.5) * width;
+  const anchorY = (subConfig?.y ?? 0.89) * height;
+  const boxX = Math.max(10, Math.min(width - boxW - 10, anchorX - boxW / 2));
+  const boxY = Math.max(10, Math.min(height - boxH - 10, anchorY - boxH / 2));
+
+  if (style !== "tiktok") {
+    ctx.fillStyle = style === "glass" ? "rgba(6, 12, 28, 0.82)" : "rgba(4, 9, 22, 0.80)";
+    ctx.strokeStyle = style === "glass" ? "rgba(251, 191, 36, 0.45)" : "rgba(56, 189, 248, 0.45)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.roundRect(boxX, boxY, boxW, boxH, 14);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  lines.forEach((ln, li) => {
+    const lineStr = ln.map((w) => w.text).join(" ");
+    const totalW = ctx.measureText(lineStr).width;
+    const sx = totalW > boxW - 24 ? (boxW - 24) / totalW : 1;
+    const baseY = boxY + padY + li * lineH + fontSize * 0.84;
+
+    ctx.save();
+    ctx.translate(boxX + boxW / 2, baseY);
+    ctx.scale(sx, 1);
+    let cursorX = -totalW / 2;
+
+    for (const w of ln) {
+      const ww = ctx.measureText(w.text).width;
+      const highlight = w.active && style !== "glass";
+      if (style === "tiktok") {
+        ctx.lineJoin = "round";
+        ctx.lineWidth = Math.max(5, Math.round(fontSize * 0.22));
+        ctx.strokeStyle = "rgba(2, 6, 18, 0.96)";
+        ctx.strokeText(w.text, cursorX, 0);
+      }
+      if (highlight) {
+        ctx.fillStyle = "#fbbf24";
+        ctx.shadowColor = "#fbbf24";
+        ctx.shadowBlur = 14;
+      } else {
+        ctx.fillStyle = "#f8fafc";
+        ctx.shadowBlur = style === "tiktok" ? 4 : 0;
+        ctx.shadowColor = "rgba(0,0,0,0.85)";
+      }
+      ctx.fillText(w.text, cursorX, 0);
+      cursorX += ww + spaceW;
+    }
+    ctx.restore();
+  });
+
+  recordHitBox(hitBoxes, "__subtitle__", boxX, boxY, boxW, boxH, width, height);
+  ctx.restore();
+}
+
+export function compositeTimelineFrame(canvas, {
+  clips,
+  playheadSec,
+  mediaElementsMap,
+  logoImagesMap,
+  chromaKey,
+  subtitleCues,
+  subConfig,
+  hitBoxes,
+}) {
+  const ctx = canvas.getContext("2d");
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
+  const width = canvas.width;
+  const height = canvas.height;
+
+  if (hitBoxes) {
+    for (const k of Object.keys(hitBoxes)) delete hitBoxes[k];
+  }
+
+  // Deep studio canvas backdrop
+  const bg = ctx.createLinearGradient(0, 0, 0, height);
+  bg.addColorStop(0, "#050914");
+  bg.addColorStop(1, "#0b1329");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, width, height);
+
+  // Active clips at current playhead
+  const active = clips.filter(
+    (c) => c.visible !== false && playheadSec >= c.start && playheadSec < c.start + c.duration
+  );
+
+  // Track 1: Main Video / Intro / Image
+  const mainClips = active.filter((c) => c.track === "video");
+  if (mainClips.length === 0) {
+    // Clean empty-stage guide
+    ctx.save();
+    ctx.fillStyle = "rgba(148, 163, 184, 0.35)";
+    ctx.font = "600 18px 'Segoe UI', system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("ICTC PROCLIP STUDIO • Chọn Intro từ Thư viện hoặc Tải Video vào Track 1", width / 2, height / 2);
+    ctx.restore();
+  }
+
+  for (const clip of mainClips) {
+    const localSec = Math.max(0, playheadSec - clip.start);
+    const { alpha, scale, offsetX } = computeTransition(clip, localSec);
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.filter = buildFilterString(clip.color);
+
+    if (clip.kind === "intro") {
+      const logoImg = clip.logoUrl ? logoImagesMap.get(clip.logoUrl) : null;
+      renderIntroFrame(ctx, {
+        width,
+        height,
+        clip,
+        progress: localSec / Math.max(0.2, clip.duration),
+        logoImg,
+      });
+      recordHitBox(hitBoxes, clip.id, 0, 0, width, height, width, height);
+    } else {
+      const el = mediaElementsMap.get(clip.mediaId);
+      if (el && (el.readyState === undefined || el.readyState >= 2)) {
+        const sc = (clip.scale ?? 1) * scale;
+        const boxW = width * sc;
+        const boxH = height * sc;
+        const cx = (clip.x ?? 0.5) * width + offsetX;
+        const cy = (clip.y ?? 0.5) * height;
+        const bx = cx - boxW / 2;
+        const by = cy - boxH / 2;
+        drawMediaFitted(ctx, el, bx, by, boxW, boxH, clip.fit || "contain");
+        recordHitBox(hitBoxes, clip.id, bx, by, boxW, boxH, width, height);
+      }
+    }
+    ctx.restore();
+  }
+
+  // Track 2: Overlay / MC / Logo (supports Chroma-Key + direct drag/scale)
+  const overlayClips = active.filter((c) => c.track === "overlay");
+  for (const clip of overlayClips) {
+    const el = mediaElementsMap.get(clip.mediaId);
+    if (!el || (el.readyState !== undefined && el.readyState < 2)) continue;
+    const localSec = Math.max(0, playheadSec - clip.start);
+    const { alpha, scale } = computeTransition(clip, localSec);
+
+    let src = el;
+    if (clip.chromaKey?.enabled && chromaKey) {
+      const keyed = chromaKey.process(el, {
+        enableChromaKey: true,
+        keyColor: clip.chromaKey.keyColor || "#00b140",
+        similarity: clip.chromaKey.similarity ?? 0.36,
+        smoothness: clip.chromaKey.smoothness ?? 0.14,
+        spill: 0.85,
+        rimColor: "#22d3ee",
+        rimStrength: 0.45,
+      });
+      if (keyed) src = keyed;
+    }
+
+    const mw = src.videoWidth || src.naturalWidth || src.width || 640;
+    const mh = src.videoHeight || src.naturalHeight || src.height || 640;
+    const ratio = mw / Math.max(1, mh);
+    const targetH = height * 0.46 * (clip.scale ?? 1) * scale;
+    const targetW = targetH * ratio;
+    const cx = (clip.x ?? 0.82) * width;
+    const cy = (clip.y ?? 0.72) * height;
+    const bx = cx - targetW / 2;
+    const by = cy - targetH / 2;
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.filter = buildFilterString(clip.color);
+    ctx.drawImage(src, bx, by, targetW, targetH);
+    ctx.restore();
+
+    recordHitBox(hitBoxes, clip.id, bx, by, targetW, targetH, width, height);
+  }
+
+  // Track 3: Text / Lower-Third / Callout
+  const textClips = active.filter((c) => c.track === "text");
+  for (const clip of textClips) {
+    drawTextLayer(ctx, {
+      clip,
+      width,
+      height,
+      localSec: Math.max(0, playheadSec - clip.start),
+      hitBoxes,
+    });
+  }
+
+  // Track 4: Auto-Synced Karaoke Subtitles
+  drawSubtitlesTrack(ctx, {
+    width,
+    height,
+    cues: subtitleCues,
+    playheadMs: playheadSec * 1000,
+    subConfig,
+    hitBoxes,
+  });
+}
