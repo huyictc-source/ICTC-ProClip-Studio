@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import zipfile
 
 APP_NAME = "ICTC ProClip Studio"
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.3.0"
 
 
 def _payload_path() -> Path:

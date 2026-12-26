@@ -99,6 +99,12 @@ export default function App() {
   const [audioDucking, setAudioDucking] = useState(true);
   const [trackStates, setTrackStates] = useState({}); // { [trackId]: { hidden, muted, locked } }
   const [magneticSnap, setMagneticSnap] = useState(true);
+  const [toolMode, setToolMode] = useState("select"); // "select" (V) | "razor" (C)
+  const [inPoint, setInPoint] = useState(null);
+  const [outPoint, setOutPoint] = useState(null);
+  const [shuttleSpeed, setShuttleSpeed] = useState(1); // J/K/L shuttle: -2, -1, 1, 2, 4
+  const shuttleSpeedRef = useRef(1);
+  shuttleSpeedRef.current = shuttleSpeed;
   const [waveformsMap, setWaveformsMap] = useState({}); // { [serverMediaId]: number[] }
   const [showExportModal, setShowExportModal] = useState(false);
   const [isScreenRec, setIsScreenRec] = useState(false);
@@ -328,15 +334,23 @@ export default function App() {
       }
 
       if (isPlayingRef.current) {
-        playheadRef.current += dt;
-        if (playheadRef.current >= totalDurationRef.current) {
+        playheadRef.current += dt * shuttleSpeedRef.current;
+        if (playheadRef.current < 0) {
+          playheadRef.current = 0;
+          isPlayingRef.current = false;
+          setIsPlaying(false);
+          setShuttleSpeed(1);
+          setPlayheadSec(0);
+          syncMediaToPlayhead(0, false, true);
+        } else if (playheadRef.current >= totalDurationRef.current) {
           playheadRef.current = totalDurationRef.current;
           isPlayingRef.current = false;
           setIsPlaying(false);
+          setShuttleSpeed(1);
           setPlayheadSec(totalDurationRef.current);
           syncMediaToPlayhead(playheadRef.current, false, false);
         } else {
-          syncMediaToPlayhead(playheadRef.current, true, false);
+          syncMediaToPlayhead(playheadRef.current, shuttleSpeedRef.current > 0, shuttleSpeedRef.current !== 1);
           uiSyncAcc += dt;
           if (uiSyncAcc >= 0.08) {
             uiSyncAcc = 0;
@@ -699,9 +713,35 @@ export default function App() {
     const onKey = (e) => {
       const tag = (e.target?.tagName || "").toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
-      if (e.code === "Space") {
+      if (e.code === "Space" || e.key === "k" || e.key === "K") {
         e.preventDefault();
+        setShuttleSpeed(1);
         togglePlay();
+      } else if ((e.key === "l" || e.key === "L") && !e.ctrlKey) {
+        e.preventDefault();
+        const nextSpd = !isPlayingRef.current ? 1 : shuttleSpeedRef.current >= 4 ? 4 : shuttleSpeedRef.current * 2;
+        setShuttleSpeed(nextSpd);
+        isPlayingRef.current = true;
+        setIsPlaying(true);
+        setStatusText(`⏩ Shuttle Phát nhanh ${nextSpd}x (L)`);
+      } else if ((e.key === "j" || e.key === "J") && !e.ctrlKey) {
+        e.preventDefault();
+        const nextSpd = shuttleSpeedRef.current <= -2 ? -4 : -2;
+        setShuttleSpeed(nextSpd);
+        isPlayingRef.current = true;
+        setIsPlaying(true);
+        setStatusText(`⏪ Shuttle Tua ngược ${Math.abs(nextSpd)}x (J)`);
+      } else if ((e.key === "v" || e.key === "V") && !e.ctrlKey) {
+        setToolMode("select");
+      } else if ((e.key === "c" || e.key === "C") && !e.ctrlKey) {
+        setToolMode("razor");
+        setStatusText("✂️ Chế độ Dao lam (Razor C): bấm trực tiếp vào bất kỳ vị trí nào trên clip để cắt!");
+      } else if ((e.key === "i" || e.key === "I") && !e.ctrlKey) {
+        setInPoint(Number(playheadRef.current.toFixed(2)));
+        setStatusText(`Đặt điểm In [ tại ${playheadRef.current.toFixed(1)}s`);
+      } else if ((e.key === "o" || e.key === "O") && !e.ctrlKey) {
+        setOutPoint(Number(playheadRef.current.toFixed(2)));
+        setStatusText(`Đặt điểm Out ] tại ${playheadRef.current.toFixed(1)}s`);
       } else if ((e.key === "m" || e.key === "M") && !e.ctrlKey) {
         e.preventDefault();
         handleAddMarker();
@@ -1069,12 +1109,11 @@ export default function App() {
     );
   }, []);
 
-  const handleSplitSelected = () => {
-    const target = clips.find((c) => c.id === selectedClipId);
+  const handleSplitClipAt = (clipId, t) => {
+    const target = clips.find((c) => c.id === clipId);
     if (!target) return;
-    const t = playheadRef.current;
-    if (t <= target.start + 0.25 || t >= target.start + target.duration - 0.25) {
-      setStatusText("Di chuyển Playhead vào giữa clip cần cắt rồi bấm Cắt (Split).");
+    if (t <= target.start + 0.2 || t >= target.start + target.duration - 0.2) {
+      setStatusText("Di chuyển vị trí cắt vào bên trong clip.");
       return;
     }
     const leftDur = Number((t - target.start).toFixed(2));
@@ -1090,6 +1129,11 @@ export default function App() {
     commitClips((prev) => prev.flatMap((c) => (c.id === target.id ? [{ ...c, duration: leftDur }, rightClip] : [c])));
     setSelectedClipId(rightClip.id);
     setStatusText(`✂️ Đã cắt đôi clip tại ${t.toFixed(1)}s.`);
+  };
+
+  const handleSplitSelected = () => {
+    if (!selectedClipId) return;
+    handleSplitClipAt(selectedClipId, playheadRef.current);
   };
 
   const handleDuplicateSelected = () => {
@@ -1198,21 +1242,27 @@ export default function App() {
         rec.onstop = () => resolve(new Blob(chunks, { type: mime }));
       });
 
-      // Play from 0 to totalDuration
-      playheadRef.current = 0;
-      setPlayheadSec(0);
+      // Respect FilmCraft In -> Out export range when set
+      const rangeStart = inPoint !== null ? Math.max(0, inPoint) : 0;
+      const rangeEnd = outPoint !== null && outPoint > rangeStart + 0.2 ? Math.min(totalDurationRef.current, outPoint) : totalDurationRef.current;
+
+      setShuttleSpeed(1);
+      playheadRef.current = rangeStart;
+      setPlayheadSec(rangeStart);
       isPlayingRef.current = true;
       setIsPlaying(true);
-      syncMediaToPlayhead(0, true, true);
+      syncMediaToPlayhead(rangeStart, true, true);
       rec.start(250);
 
       await new Promise((resolve) => {
         const check = setInterval(() => {
-          if (!isPlayingRef.current || playheadRef.current >= totalDurationRef.current - 0.05) {
+          if (!isPlayingRef.current || playheadRef.current >= rangeEnd - 0.05) {
             clearInterval(check);
+            isPlayingRef.current = false;
+            setIsPlaying(false);
             resolve();
           }
-        }, 120);
+        }, 100);
       });
 
       rec.stop();
@@ -2010,11 +2060,12 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT PANEL: Inspector (Color Grading, Transitions, Transform, Chroma-Key, Keyframes, Denoise) */}
+        {/* RIGHT PANEL: Inspector (Color Grading + FilmCraft Scopes, Transitions, Transform, Chroma-Key, Keyframes, Denoise) */}
         <aside className="col-span-3 border-l border-[#272b33] bg-[#181b20] min-h-0 overflow-hidden">
           <InspectorPanel
             clip={selectedClip}
             playheadSec={playheadSec}
+            sourceCanvasRef={canvasRef}
             onUpdate={handleUpdateClip}
             onDenoiseClip={handleDenoiseClip}
             isDenoising={isBusyAI}
@@ -2036,6 +2087,17 @@ export default function App() {
         onMoveClip={handleMoveClip}
         onTrimClip={handleTrimClip}
         onSplitSelected={handleSplitSelected}
+        onSplitClipAt={handleSplitClipAt}
+        toolMode={toolMode}
+        onToolModeChange={setToolMode}
+        inPoint={inPoint}
+        outPoint={outPoint}
+        onSetInPoint={() => setInPoint(Number(playheadRef.current.toFixed(2)))}
+        onSetOutPoint={() => setOutPoint(Number(playheadRef.current.toFixed(2)))}
+        onClearInOut={() => {
+          setInPoint(null);
+          setOutPoint(null);
+        }}
         onAutoCutSilenceSelected={handleAutoCutSilenceSelected}
         onRippleDeleteSelected={handleRippleDeleteSelected}
         onFreezeSelected={handleFreezeSelected}

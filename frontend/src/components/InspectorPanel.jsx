@@ -2,9 +2,10 @@ import React, { useState } from "react";
 import { Gauge, Palette, Sliders, Sparkles, Video, Volume2 } from "lucide-react";
 import { COLOR_PRESETS } from "../data/introTemplates";
 import { FILMORA_TRANSITIONS, SPEED_RAMP_PRESETS } from "../engine/timelineCompositor";
+import VideoScopesPanel from "./VideoScopesPanel";
 
-// Authentic Filmora 14 4-Tab Right Inspector: Video | Âm thanh | Màu sắc | Tốc độ
-export default function InspectorPanel({ clip, playheadSec = 0, onUpdate, onDenoiseClip, isDenoising = false }) {
+// Authentic Filmora 14 + FilmCraft 4-Tab Right Inspector: Video | Âm thanh | Màu sắc | Tốc độ
+export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef, onUpdate, onDenoiseClip, isDenoising = false }) {
   const [tab, setTab] = useState("video"); // "video" | "audio" | "color" | "speed"
 
   if (!clip) {
@@ -387,7 +388,8 @@ export default function InspectorPanel({ clip, playheadSec = 0, onUpdate, onDeno
 
         {tab === "color" && (
           <div className="space-y-2.5 text-slate-400">
-            <span className="text-[10px] font-bold uppercase text-[#00d2b8]">Bộ lọc LUT &amp; Chỉnh màu</span>
+            <VideoScopesPanel sourceCanvasRef={sourceCanvasRef} />
+            <span className="text-[10px] font-bold uppercase text-[#00d2b8] block pt-1">Bộ lọc LUT (18) &amp; Chỉnh màu</span>
             <div className="grid grid-cols-2 gap-1.5">
               {COLOR_PRESETS.map((p) => (
                 <button

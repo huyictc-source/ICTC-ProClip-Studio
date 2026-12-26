@@ -8,6 +8,7 @@ import {
   Layers,
   Lock,
   Magnet,
+  MousePointer2,
   Music,
   Scissors,
   Snowflake,
@@ -49,6 +50,14 @@ export default function MultiTrackTimeline({
   onMoveClip,
   onTrimClip,
   onSplitSelected,
+  onSplitClipAt,
+  toolMode = "select",
+  onToolModeChange,
+  inPoint = null,
+  outPoint = null,
+  onSetInPoint,
+  onSetOutPoint,
+  onClearInOut,
   onAutoCutSilenceSelected,
   onRippleDeleteSelected,
   onFreezeSelected,
@@ -138,15 +147,64 @@ export default function MultiTrackTimeline({
       {/* Timeline Toolbar */}
       <div className="h-9 shrink-0 px-3 border-b border-slate-800/90 flex items-center justify-between gap-2 text-[11px]">
         <div className="flex items-center gap-1.5">
+          {/* FilmCraft Select (V) vs Razor (C) Tool */}
+          <div className="flex bg-[#121418] rounded-md p-0.5 border border-[#2d323c]">
+            <button
+              type="button"
+              onClick={() => onToolModeChange?.("select")}
+              title="Công cụ Chọn & Kéo thả (Phím V)"
+              className={`px-1.5 py-0.5 rounded flex items-center gap-1 ${
+                toolMode === "select" ? "bg-[#00d2b8] text-slate-950 font-bold" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <MousePointer2 className="w-3 h-3" /> V
+            </button>
+            <button
+              type="button"
+              onClick={() => onToolModeChange?.("razor")}
+              title="Dao lam Cắt trực tiếp khi bấm vào clip (Phím C)"
+              className={`px-1.5 py-0.5 rounded flex items-center gap-1 ${
+                toolMode === "razor" ? "bg-amber-400 text-slate-950 font-bold" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Scissors className="w-3 h-3" /> C
+            </button>
+          </div>
           <button
             type="button"
             disabled={!selectedClipId}
             onClick={onSplitSelected}
             title="Cắt đôi clip tại vị trí Playhead (S)"
-            className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-semibold disabled:opacity-35"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-cyan-300 font-semibold disabled:opacity-35"
           >
-            <Scissors className="w-3.5 h-3.5" /> Cắt (S)
+            <Scissors className="w-3.5 h-3.5" /> Cắt
           </button>
+          <button
+            type="button"
+            onClick={onSetInPoint}
+            title="Đặt điểm Bắt đầu vùng xuất (Phím I)"
+            className="px-1.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[#00d2b8] font-bold"
+          >
+            [ I
+          </button>
+          <button
+            type="button"
+            onClick={onSetOutPoint}
+            title="Đặt điểm Kết thúc vùng xuất (Phím O)"
+            className="px-1.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[#00d2b8] font-bold"
+          >
+            O ]
+          </button>
+          {(inPoint !== null || outPoint !== null) && (
+            <button
+              type="button"
+              onClick={onClearInOut}
+              title="Xóa vùng In/Out"
+              className="px-1.5 py-1 rounded-md bg-slate-900 border border-slate-700 text-slate-400 hover:text-rose-300 text-[10px]"
+            >
+              × I/O
+            </button>
+          )}
           <button
             type="button"
             disabled={!canFreeze}
@@ -358,9 +416,22 @@ export default function MultiTrackTimeline({
                         return (
                           <div
                             key={clip.id}
-                            onPointerDown={(e) => startDragClip(e, clip, "move")}
+                            onPointerDown={(e) => {
+                              if (toolMode === "razor") {
+                                e.stopPropagation();
+                                const el = scrollRef.current;
+                                if (!el) return;
+                                const rect = el.getBoundingClientRect();
+                                const clickSec = (e.clientX - rect.left + el.scrollLeft) / pxPerSec;
+                                onSplitClipAt?.(clip.id, clickSec);
+                                return;
+                              }
+                              startDragClip(e, clip, "move");
+                            }}
                             style={{ left: `${left}px`, width: `${w}px` }}
-                            className={`absolute top-1 bottom-1 rounded-md bg-gradient-to-r ${tr.color} border cursor-grab active:cursor-grabbing flex items-center px-2 overflow-hidden ${
+                            className={`absolute top-1 bottom-1 rounded-md bg-gradient-to-r ${tr.color} border ${
+                              toolMode === "razor" ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
+                            } flex items-center px-2 overflow-hidden ${
                               isSel ? "ring-2 ring-amber-400 border-amber-300 z-10" : ""
                             }`}
                           >
@@ -413,6 +484,17 @@ export default function MultiTrackTimeline({
                 </div>
               );
             })}
+
+            {/* FilmCraft In -> Out Export Range Highlight */}
+            {(inPoint !== null || outPoint !== null) && (
+              <div
+                style={{
+                  left: `${(inPoint ?? 0) * pxPerSec}px`,
+                  width: `${Math.max(4, ((outPoint ?? totalDuration) - (inPoint ?? 0)) * pxPerSec)}px`,
+                }}
+                className="absolute top-0 bottom-0 bg-[#00d2b8]/12 border-x-2 border-[#00d2b8] pointer-events-none z-10"
+              />
+            )}
 
             {/* Beat Markers on Timeline */}
             {markers.map((mSec, idx) => (
