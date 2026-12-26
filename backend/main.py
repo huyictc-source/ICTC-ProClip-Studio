@@ -22,7 +22,15 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from ffmpeg_engine import denoise_audio_track, lossless_cut, probe_media, transcode_to_mp4
+from ffmpeg_engine import (
+    create_preview_proxy,
+    denoise_audio_track,
+    detect_speech_segments,
+    extract_waveform_peaks,
+    lossless_cut,
+    probe_media,
+    transcode_to_mp4,
+)
 from license_engine import activate_license, deactivate_license, get_license_status
 from updater_engine import apply_git_update, check_for_updates, read_version_info
 
@@ -224,6 +232,48 @@ async def serve_media_file(media_id: str):
     if not target.exists():
         raise HTTPException(status_code=404, detail="Không tìm thấy file media.")
     return FileResponse(str(target))
+
+
+@app.get("/api/media/waveform/{media_id}")
+async def get_media_waveform(media_id: str, bars: int = 96):
+    """Return normalized audio waveform peaks for rendering inside Timeline clips."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media.")
+    peaks = await asyncio.to_thread(extract_waveform_peaks, str(src), max(24, min(200, bars)))
+    return {"ok": True, "media_id": safe, "peaks": peaks}
+
+
+@app.post("/api/audio/detect-silence/{media_id}")
+async def detect_silence_endpoint(media_id: str, noise_db: float = -32.0, min_silence: float = 0.55):
+    """Auto-Silence Cut (Cliprithm / Filmora Smart Cut): detect dead-air pauses and return speech segments."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media trên server.")
+    try:
+        return await asyncio.to_thread(detect_speech_segments, str(src), noise_db, min_silence)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/media/proxy/{media_id}")
+async def create_proxy_endpoint(media_id: str):
+    """Generate a smooth 720p preview proxy for heavy 4K footage so timeline preview stays 60fps."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media gốc.")
+    proxy_id = f"proxy_{os.path.splitext(safe)[0]}.mp4"
+    proxy_path = WORKSPACE_MEDIA_DIR / proxy_id
+    try:
+        if not proxy_path.exists():
+            await asyncio.to_thread(create_preview_proxy, str(src), str(proxy_path))
+        meta = await asyncio.to_thread(probe_media, str(proxy_path))
+        return {"ok": True, "proxy_id": proxy_id, "url": f"/api/media/file/{proxy_id}", **meta}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.post("/api/audio/denoise/{media_id}")

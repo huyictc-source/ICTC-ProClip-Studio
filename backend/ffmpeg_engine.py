@@ -157,3 +157,137 @@ def denoise_audio_track(input_path: str, output_path: str) -> str:
         err = proc.stderr.decode("utf-8", errors="ignore")[-300:]
         raise RuntimeError(f"FFmpeg Khử ồn thất bại: {err}")
     return output_path
+
+
+def detect_speech_segments(
+    input_path: str,
+    noise_db: float = -32.0,
+    min_silence: float = 0.55,
+    pad_sec: float = 0.08,
+) -> Dict[str, Any]:
+    """Cliprithm / silencecut-ffmpeg style smart silence detector returning kept speech segments."""
+    import re
+
+    meta = probe_media(input_path)
+    total_dur = float(meta.get("duration") or 0.0)
+    cmd = [
+        "ffmpeg",
+        "-i",
+        input_path,
+        "-af",
+        f"silencedetect=noise={noise_db}dB:d={min_silence}",
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
+    stderr = proc.stderr.decode("utf-8", errors="ignore")
+
+    silences = []
+    cur_start = None
+    for line in stderr.splitlines():
+        m_start = re.search(r"silence_start:\s*([0-9.]+)", line)
+        m_end = re.search(r"silence_end:\s*([0-9.]+)", line)
+        if m_start:
+            cur_start = float(m_start.group(1))
+        elif m_end and cur_start is not None:
+            silences.append((cur_start, float(m_end.group(1))))
+            cur_start = None
+    if cur_start is not None and total_dur > cur_start:
+        silences.append((cur_start, total_dur))
+
+    # Invert silent spans into speech spans with subtle padding for natural jump-cuts
+    kept = []
+    cursor = 0.0
+    for s_start, s_end in silences:
+        seg_start = max(0.0, cursor - (pad_sec if cursor > 0 else 0.0))
+        seg_end = min(total_dur, s_start + pad_sec)
+        if seg_end - seg_start >= 0.25:
+            kept.append({"start": round(seg_start, 2), "end": round(seg_end, 2)})
+        cursor = s_end
+    if total_dur - cursor >= 0.25:
+        kept.append({"start": round(max(0.0, cursor - pad_sec), 2), "end": round(total_dur, 2)})
+
+    if not kept and total_dur > 0:
+        kept = [{"start": 0.0, "end": round(total_dur, 2)}]
+
+    saved_sec = round(max(0.0, total_dur - sum(k["end"] - k["start"] for k in kept)), 2)
+    return {
+        "ok": True,
+        "duration": round(total_dur, 2),
+        "silences_removed": len(silences),
+        "saved_sec": saved_sec,
+        "segments": kept,
+    }
+
+
+def extract_waveform_peaks(input_path: str, num_bars: int = 96) -> list[float]:
+    """OpenCut / Filmora style fast audio waveform peaks extraction via FFmpeg 8kHz mono s16le pipe."""
+    import struct
+
+    cmd = [
+        "ffmpeg",
+        "-v",
+        "quiet",
+        "-i",
+        input_path,
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "4000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+    raw = proc.stdout
+    if not raw or len(raw) < 4:
+        return []
+
+    sample_count = len(raw) // 2
+    samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2])
+    chunk = max(1, sample_count // num_bars)
+    peaks = []
+    max_p = 1
+    for i in range(0, sample_count, chunk):
+        seg = samples[i : i + chunk]
+        if not seg:
+            continue
+        p = max(abs(x) for x in seg)
+        peaks.append(p)
+        if p > max_p:
+            max_p = p
+        if len(peaks) >= num_bars:
+            break
+    return [round(p / max_p, 3) for p in peaks]
+
+
+def create_preview_proxy(input_path: str, output_path: str) -> str:
+    """Create a fast, silky 60fps 720p preview proxy for heavy 4K screen recordings."""
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-i",
+        input_path,
+        "-vf",
+        "scale=-2:720",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "26",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        "-movflags",
+        "+faststart",
+        output_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    if proc.returncode != 0 or not os.path.exists(output_path):
+        err = proc.stderr.decode("utf-8", errors="ignore")[-260:]
+        raise RuntimeError(f"Tạo Proxy 720p lỗi: {err}")
+    return output_path

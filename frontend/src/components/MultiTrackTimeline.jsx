@@ -49,14 +49,19 @@ export default function MultiTrackTimeline({
   onMoveClip,
   onTrimClip,
   onSplitSelected,
+  onAutoCutSilenceSelected,
+  onRippleDeleteSelected,
   onFreezeSelected,
   onAddMarker,
   markers = [],
+  waveformsMap = {},
   onDuplicateSelected,
   onDeleteSelected,
   onLosslessCutSelected,
   canLosslessCut,
   canFreeze,
+  canAutoCutSilence,
+  isAutoCutting = false,
   trackStates = {},
   onToggleTrackState,
   magneticSnap = true,
@@ -187,6 +192,26 @@ export default function MultiTrackTimeline({
           >
             <Trash2 className="w-3.5 h-3.5" /> Xóa
           </button>
+          <button
+            type="button"
+            disabled={!selectedClipId}
+            onClick={onRippleDeleteSelected}
+            title="Xóa clip và tự động dồn các clip phía sau lại (Ripple Delete)"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-rose-950 border border-slate-700 text-rose-200 disabled:opacity-35"
+          >
+            ⇤ Xóa Dồn
+          </button>
+          {canAutoCutSilence && (
+            <button
+              type="button"
+              disabled={isAutoCutting}
+              onClick={onAutoCutSilenceSelected}
+              title="Tự động nhận diện và cắt bỏ mọi khoảng im lặng bằng FFmpeg (Cliprithm / Filmora Smart Cut)"
+              className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-[#00d2b8]/15 border border-[#00d2b8]/55 text-[#00d2b8] hover:bg-[#00d2b8]/25 font-bold disabled:opacity-45"
+            >
+              {isAutoCutting ? "Đang cắt lặng..." : "✨ Cắt khoảng lặng"}
+            </button>
+          )}
           {canLosslessCut && (
             <button
               type="button"
@@ -344,7 +369,29 @@ export default function MultiTrackTimeline({
                               onPointerDown={(e) => startDragClip(e, clip, "trim-left")}
                               className="absolute left-0 top-0 bottom-0 w-1.5 cursor-ew-resize hover:bg-amber-300/70"
                             />
-                            <span className="text-[10px] font-bold text-white truncate pointer-events-none">
+                            {/* OpenCut / Filmora Live Audio Waveform inside Video & Audio clips */}
+                            {clip.serverMediaId && waveformsMap[clip.serverMediaId]?.length > 0 && (
+                              <svg
+                                viewBox={`0 0 ${waveformsMap[clip.serverMediaId].length} 24`}
+                                preserveAspectRatio="none"
+                                className="absolute inset-0 w-full h-full opacity-35 pointer-events-none"
+                              >
+                                {waveformsMap[clip.serverMediaId].map((pk, pi) => {
+                                  const bh = Math.max(1.5, pk * 22);
+                                  return (
+                                    <rect
+                                      key={pi}
+                                      x={pi + 0.15}
+                                      y={24 - bh}
+                                      width={0.7}
+                                      height={bh}
+                                      fill="#00d2b8"
+                                    />
+                                  );
+                                })}
+                              </svg>
+                            )}
+                            <span className="relative z-10 text-[10px] font-bold text-white truncate pointer-events-none drop-shadow">
                               {clip.name || clip.text || clip.kind}
                             </span>
                             {/* Diamond Keyframe markers directly on clip bar */}

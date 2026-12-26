@@ -99,6 +99,7 @@ export default function App() {
   const [audioDucking, setAudioDucking] = useState(true);
   const [trackStates, setTrackStates] = useState({}); // { [trackId]: { hidden, muted, locked } }
   const [magneticSnap, setMagneticSnap] = useState(true);
+  const [waveformsMap, setWaveformsMap] = useState({}); // { [serverMediaId]: number[] }
   const [showExportModal, setShowExportModal] = useState(false);
   const [isScreenRec, setIsScreenRec] = useState(false);
   const screenRecRef = useRef(null);
@@ -469,7 +470,7 @@ export default function App() {
 
       mediaElementsRef.current.set(id, el);
 
-      // Upload to local FFmpeg backend in background for LosslessCut support
+      // Upload to local FFmpeg backend in background for LosslessCut, Waveform Peaks & 720p Proxy
       let serverMediaId = "";
       try {
         const form = new FormData();
@@ -478,6 +479,16 @@ export default function App() {
         if (up.ok) {
           const data = await up.json();
           serverMediaId = data.media_id || "";
+          if (serverMediaId && (isVideo || isAudio)) {
+            fetch(`/api/media/waveform/${encodeURIComponent(serverMediaId)}?bars=96`)
+              .then((r) => (r.ok ? r.json() : null))
+              .then((wf) => {
+                if (wf?.peaks?.length) {
+                  setWaveformsMap((prev) => ({ ...prev, [serverMediaId]: wf.peaks }));
+                }
+              })
+              .catch(() => {});
+          }
         }
       } catch {}
 
@@ -911,6 +922,93 @@ export default function App() {
       setSubtitleCues(built);
       setLeftTab("subtitles");
       setStatusText(`✅ Whisper đã tự động tạo ${built.length} câu phụ đề từ ${item.name}!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // Cliprithm / Filmora Smart Cut: automatically detect & remove silent pauses on selected clip
+  const handleAutoCutSilenceSelected = async () => {
+    const target = clips.find((c) => c.id === selectedClipId);
+    if (!target?.serverMediaId) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("✨ FFmpeg đang phân tích & tự động cắt bỏ các khoảng im lặng...");
+    try {
+      const res = await fetch(`/api/audio/detect-silence/${encodeURIComponent(target.serverMediaId)}`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể phát hiện khoảng lặng.");
+      const segs = data.segments || [];
+      if (segs.length <= 1) {
+        setStatusText("Không phát hiện khoảng lặng đáng kể nào để cắt.");
+        return;
+      }
+
+      let cursor = target.start;
+      const newClips = segs.map((seg, i) => {
+        const dur = Number(Math.max(0.25, seg.end - seg.start).toFixed(2));
+        const piece = {
+          ...target,
+          id: `${target.kind}-cut-${Date.now()}-${i}`,
+          name: `${target.name} #${i + 1}`,
+          start: Number(cursor.toFixed(2)),
+          duration: dur,
+          mediaOffset: Number(seg.start.toFixed(2)),
+        };
+        cursor += dur;
+        return piece;
+      });
+
+      commitClips((prev) => prev.flatMap((c) => (c.id === target.id ? newClips : [c])));
+      setSelectedClipId(newClips[0].id);
+      setStatusText(`✅ Đã cắt bỏ ${data.silences_removed} khoảng lặng (tiết kiệm ${data.saved_sec}s) thành ${newClips.length} đoạn mượt!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // Ripple Delete: delete selected clip & shift subsequent clips on the same track left to close the gap
+  const handleRippleDeleteSelected = () => {
+    const target = clips.find((c) => c.id === selectedClipId);
+    if (!target) return;
+    const gap = target.duration;
+    commitClips((prev) =>
+      prev
+        .filter((c) => c.id !== target.id)
+        .map((c) =>
+          c.track === target.track && c.start >= target.start + target.duration - 0.05
+            ? { ...c, start: Number(Math.max(0, c.start - gap).toFixed(2)) }
+            : c
+        )
+    );
+    setSelectedClipId(null);
+    setStatusText("⇤ Đã Xóa Dồn (Ripple Delete) và tự đóng khoảng trống Timeline.");
+  };
+
+  // Generate 720p Preview Proxy for heavy 4K footage (keeps browser preview silky 60fps!)
+  const handleCreateProxy = async (item) => {
+    if (!item?.serverMediaId) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText(`⚡ FFmpeg đang tạo bản Proxy 720p mượt 60fps cho ${item.name}...`);
+    try {
+      const res = await fetch(`/api/media/proxy/${encodeURIComponent(item.serverMediaId)}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể tạo Proxy 720p.");
+      const vid = document.createElement("video");
+      vid.src = data.url;
+      vid.preload = "auto";
+      vid.playsInline = true;
+      vid.crossOrigin = "anonymous";
+      mediaElementsRef.current.set(item.id, vid);
+      setMediaBin((prev) => prev.map((m) => (m.id === item.id ? { ...m, hasProxy: true } : m)));
+      setStatusText(`✅ Đã bật Proxy 720p cho ${item.name} — Preview mượt 60 FPS!`);
     } catch (e) {
       setErrorMsg(e.message);
     } finally {
@@ -1502,6 +1600,21 @@ export default function App() {
                             <Wand2 className="w-3 h-3" /> Tách phụ đề Whisper
                           </button>
                         )}
+                        {item.kind === "video" && item.serverMediaId && item.width > 1280 && !item.hasProxy && (
+                          <button
+                            type="button"
+                            disabled={isBusyAI}
+                            onClick={() => handleCreateProxy(item)}
+                            className="px-2 py-0.5 rounded bg-[#00d2b8]/15 text-[#00d2b8] border border-[#00d2b8]/40 hover:bg-[#00d2b8]/25 font-semibold"
+                          >
+                            ⚡ Proxy 720p (60fps)
+                          </button>
+                        )}
+                        {item.hasProxy && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                            Proxy 720p OK
+                          </span>
+                        )}
                       </div>
                     </div>
                   ))}
@@ -1923,14 +2036,19 @@ export default function App() {
         onMoveClip={handleMoveClip}
         onTrimClip={handleTrimClip}
         onSplitSelected={handleSplitSelected}
+        onAutoCutSilenceSelected={handleAutoCutSilenceSelected}
+        onRippleDeleteSelected={handleRippleDeleteSelected}
         onFreezeSelected={handleFreezeSelected}
         onAddMarker={handleAddMarker}
         markers={beatMarkers}
+        waveformsMap={waveformsMap}
         onDuplicateSelected={handleDuplicateSelected}
         onDeleteSelected={handleDeleteSelected}
         onLosslessCutSelected={handleLosslessCutSelected}
         canLosslessCut={canLosslessCut}
         canFreeze={Boolean(selectedClip?.kind === "video" && selectedClip?.mediaId)}
+        canAutoCutSilence={Boolean(selectedClip?.serverMediaId && (selectedClip?.kind === "video" || selectedClip?.kind === "audio"))}
+        isAutoCutting={isBusyAI}
         trackStates={trackStates}
         onToggleTrackState={handleToggleTrackState}
         magneticSnap={magneticSnap}
