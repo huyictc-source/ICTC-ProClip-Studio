@@ -75,7 +75,22 @@ export default function MultiTrackTimeline({
   onToggleTrackState,
   magneticSnap = true,
   onToggleMagneticSnap,
+  extraTracks = [],
+  onAddExtraTrack,
+  onCompoundSelected,
 }) {
+  const allTracks = [
+    ...TRACKS,
+    ...extraTracks.map((t) => ({
+      id: t.id,
+      label: t.label,
+      icon: t.type === "audio" ? Music : Film,
+      color:
+        t.type === "audio"
+          ? "from-indigo-500/35 to-violet-600/35 border-indigo-400/60"
+          : "from-teal-500/35 to-cyan-600/35 border-teal-400/60",
+    })),
+  ];
   const scrollRef = useRef(null);
   const durationSpan = Math.max(20, Math.ceil(totalDuration + 6));
   const trackWidth = Math.max(760, Math.round(durationSpan * pxPerSec));
@@ -237,6 +252,15 @@ export default function MultiTrackTimeline({
           <button
             type="button"
             disabled={!selectedClipId}
+            onClick={onCompoundSelected}
+            title="Gộp các clip chồng lên nhau tại vị trí này thành Compound Clip (Nhóm đồng bộ)"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-purple-300 disabled:opacity-35"
+          >
+            📦 Gộp nhóm
+          </button>
+          <button
+            type="button"
+            disabled={!selectedClipId}
             onClick={onDuplicateSelected}
             className="flex items-center gap-1 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 disabled:opacity-35"
           >
@@ -316,13 +340,30 @@ export default function MultiTrackTimeline({
 
       {/* Multi-Track Body */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Filmora 14 Track Labels + Eye / Mute / Lock Controls */}
-        <div className="w-48 shrink-0 border-r border-[#272b33] bg-[#16191f] flex flex-col">
-          <div className="h-6 border-b border-[#272b33] px-2 flex items-center justify-between text-[10px] font-bold text-slate-500">
-            <span>TRACKS (5)</span>
-            <span className="text-[9px]">👁 🔊 🔒</span>
+        {/* Filmora 14 Track Labels + Eye / Mute / Lock + Dynamic Add Track */}
+        <div className="w-48 shrink-0 border-r border-[#272b33] bg-[#16191f] flex flex-col overflow-y-auto">
+          <div className="h-6 shrink-0 border-b border-[#272b33] px-2 flex items-center justify-between text-[10px] font-bold text-slate-500">
+            <span>TRACKS ({allTracks.length})</span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onAddExtraTrack?.("video")}
+                title="Thêm Track Video mới"
+                className="px-1 rounded bg-[#00d2b8]/15 text-[#00d2b8] hover:bg-[#00d2b8]/30 text-[9px]"
+              >
+                +V
+              </button>
+              <button
+                type="button"
+                onClick={() => onAddExtraTrack?.("audio")}
+                title="Thêm Track Audio mới"
+                className="px-1 rounded bg-sky-500/15 text-sky-300 hover:bg-sky-500/30 text-[9px]"
+              >
+                +A
+              </button>
+            </div>
           </div>
-          {TRACKS.map((tr) => {
+          {allTracks.map((tr) => {
             const Icon = tr.icon;
             const st = trackStates[tr.id] || {};
             return (
@@ -386,8 +427,8 @@ export default function MultiTrackTimeline({
               ))}
             </div>
 
-            {/* 5 Track Lanes */}
-            {TRACKS.map((tr) => {
+            {/* Dynamic Multi-Track Lanes */}
+            {allTracks.map((tr) => {
               const laneClips = tr.id === "subtitle" ? [] : clips.filter((c) => c.track === tr.id);
               return (
                 <div

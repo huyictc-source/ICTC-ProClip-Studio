@@ -1,11 +1,21 @@
 import React, { useState } from "react";
-import { Gauge, Palette, Sliders, Sparkles, Video, Volume2 } from "lucide-react";
+import { Gauge, Palette, Sliders, Sparkles, Upload, Video, Volume2 } from "lucide-react";
 import { COLOR_PRESETS } from "../data/introTemplates";
-import { FILMORA_TRANSITIONS, SPEED_RAMP_PRESETS } from "../engine/timelineCompositor";
+import { FILMORA_TRANSITIONS, KEYFRAME_EASING_CURVES, SPEED_RAMP_PRESETS } from "../engine/timelineCompositor";
+import { parseCubeLut } from "../engine/aiPortraitCutout";
 import VideoScopesPanel from "./VideoScopesPanel";
 
 // Authentic Filmora 14 + FilmCraft 4-Tab Right Inspector: Video | Âm thanh | Màu sắc | Tốc độ
-export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef, onUpdate, onDenoiseClip, isDenoising = false }) {
+export default function InspectorPanel({
+  clip,
+  playheadSec = 0,
+  sourceCanvasRef,
+  onUpdate,
+  onDenoiseClip,
+  onSeparateStem,
+  onDetectBeats,
+  isDenoising = false,
+}) {
   const [tab, setTab] = useState("video"); // "video" | "audio" | "color" | "speed"
 
   if (!clip) {
@@ -243,30 +253,107 @@ export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef,
               )}
             </div>
 
-            {/* Filmora Diamond Keyframe Editor */}
-            <div className="space-y-2 pt-2 border-t border-[#272b33]">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase text-amber-300">◆ Keyframe Chuyển động ({(clip.keyframes || []).length})</span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const localT = Number(Math.max(0, Math.min(clip.duration, playheadSec - clip.start)).toFixed(2));
-                    const kf = {
-                      t: localT,
-                      x: clip.x ?? 0.5,
-                      y: clip.y ?? 0.5,
-                      scale: clip.scale ?? 1,
-                      rotation: clip.rotation ?? 0,
-                      opacity: clip.opacity ?? 1,
-                    };
-                    const rest = (clip.keyframes || []).filter((k) => Math.abs(k.t - localT) > 0.12);
-                    onUpdate(clip.id, { keyframes: [...rest, kf].sort((a, b) => a.t - b.t) });
-                  }}
-                  className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/50 text-amber-200 hover:bg-amber-400/30 text-[10px] font-bold"
-                >
-                  + ◆ Thêm mốc
-                </button>
+            {/* Privacy Blur / Mosaic Settings */}
+            {clip.kind === "blur" && (
+              <div className="space-y-2 pb-2 border-b border-[#272b33]">
+                <span className="text-[10px] font-bold uppercase text-amber-300">🛡️ Làm mờ / Che thông tin (Motion Track)</span>
+                <div className="grid grid-cols-2 gap-1.5 text-slate-400">
+                  <select
+                    value={clip.blurMode || "gaussian"}
+                    onChange={(e) => onUpdate(clip.id, { blurMode: e.target.value })}
+                    className="rounded bg-[#121418] border border-[#2d323c] px-1.5 py-1 text-white"
+                  >
+                    <option value="gaussian">Làm mờ Gaussian</option>
+                    <option value="mosaic">Ô vuông Mosaic</option>
+                  </select>
+                  <select
+                    value={clip.blurShape || "rect"}
+                    onChange={(e) => onUpdate(clip.id, { blurShape: e.target.value })}
+                    className="rounded bg-[#121418] border border-[#2d323c] px-1.5 py-1 text-white"
+                  >
+                    <option value="rect">Hình chữ nhật</option>
+                    <option value="ellipse">Hình tròn / Bầu dục</option>
+                  </select>
+                </div>
+                <label className="block space-y-1 text-slate-400">
+                  <div className="flex justify-between">
+                    <span>Độ mờ (Strength)</span>
+                    <span className="text-amber-300 font-bold">{clip.blurStrength || 18}px</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="6"
+                    max="34"
+                    value={clip.blurStrength || 18}
+                    onChange={(e) => onUpdate(clip.id, { blurStrength: parseInt(e.target.value, 10) })}
+                    className="w-full accent-amber-400 h-1"
+                  />
+                </label>
               </div>
+            )}
+
+            {/* Filmora Diamond Keyframe Graph Editor + Smart Auto-Zoom */}
+            <div className="space-y-2 pt-2 border-t border-[#272b33]">
+              <div className="flex items-center justify-between gap-1">
+                <span className="text-[10px] font-bold uppercase text-amber-300">◆ Keyframe &amp; Đồ thị ({(clip.keyframes || []).length})</span>
+                <div className="flex items-center gap-1">
+                  {clip.kind === "video" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const localT = Number(Math.max(0.2, Math.min(clip.duration - 1.2, playheadSec - clip.start)).toFixed(2));
+                        const zIn = Number(Math.min(clip.duration, localT + 0.5).toFixed(2));
+                        const zHold = Number(Math.min(clip.duration, localT + 2.2).toFixed(2));
+                        const zOut = Number(Math.min(clip.duration, localT + 2.8).toFixed(2));
+                        const autoKfs = [
+                          { t: localT, x: 0.5, y: 0.5, scale: 1, rotation: 0, opacity: 1 },
+                          { t: zIn, x: clip.x ?? 0.5, y: clip.y ?? 0.5, scale: 1.65, rotation: 0, opacity: 1 },
+                          { t: zHold, x: clip.x ?? 0.5, y: clip.y ?? 0.5, scale: 1.65, rotation: 0, opacity: 1 },
+                          { t: zOut, x: 0.5, y: 0.5, scale: 1, rotation: 0, opacity: 1 },
+                        ];
+                        onUpdate(clip.id, { keyframes: autoKfs, keyframeEasing: "ease-in-out" });
+                      }}
+                      title="Tự tạo hiệu ứng phóng to mượt 1.65x rồi thu lại (Screen Studio Auto-Zoom)"
+                      className="px-1.5 py-0.5 rounded bg-cyan-500/20 border border-cyan-400/45 text-cyan-200 hover:bg-cyan-500/30 text-[9px] font-bold"
+                    >
+                      🔍 Auto-Zoom
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const localT = Number(Math.max(0, Math.min(clip.duration, playheadSec - clip.start)).toFixed(2));
+                      const kf = {
+                        t: localT,
+                        x: clip.x ?? 0.5,
+                        y: clip.y ?? 0.5,
+                        scale: clip.scale ?? 1,
+                        rotation: clip.rotation ?? 0,
+                        opacity: clip.opacity ?? 1,
+                      };
+                      const rest = (clip.keyframes || []).filter((k) => Math.abs(k.t - localT) > 0.12);
+                      onUpdate(clip.id, { keyframes: [...rest, kf].sort((a, b) => a.t - b.t) });
+                    }}
+                    className="px-2 py-0.5 rounded bg-amber-400/20 border border-amber-400/50 text-amber-200 hover:bg-amber-400/30 text-[10px] font-bold"
+                  >
+                    + ◆ Mốc
+                  </button>
+                </div>
+              </div>
+
+              <label className="block space-y-1 text-slate-400">
+                <span>Đường cong tốc độ (Graph Easing)</span>
+                <select
+                  value={clip.keyframeEasing || "ease-in-out"}
+                  onChange={(e) => onUpdate(clip.id, { keyframeEasing: e.target.value })}
+                  className="w-full rounded bg-[#121418] border border-[#2d323c] px-1.5 py-1 text-white"
+                >
+                  {KEYFRAME_EASING_CURVES.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              </label>
+
               {(clip.keyframes || []).length > 0 && (
                 <div className="flex flex-wrap gap-1">
                   {clip.keyframes.map((k, idx) => (
@@ -290,9 +377,57 @@ export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef,
               )}
             </div>
 
-            {/* AI Chroma Key */}
-            {clip.track === "overlay" && (
-              <div className="space-y-2 pt-2 border-t border-[#272b33]">
+            {/* AI Portrait Cutout (No Green Screen) & AI Chroma Key */}
+            {String(clip.track || "").startsWith("overlay") && (
+              <div className="space-y-2.5 pt-2 border-t border-[#272b33]">
+                {/* AI Portrait Cutout */}
+                <div className="space-y-1.5 rounded-lg bg-[#121418] border border-cyan-500/30 p-2">
+                  <label className="flex items-center gap-1.5 cursor-pointer font-bold text-cyan-300">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(clip.aiCutout?.enabled)}
+                      onChange={(e) =>
+                        onUpdate(clip.id, {
+                          aiCutout: { ...(clip.aiCutout || { threshold: 48, feather: 24 }), enabled: e.target.checked },
+                        })
+                      }
+                      className="accent-cyan-400"
+                    />
+                    <Sparkles className="w-3 h-3" /> AI Tách nền (Không cần phông xanh)
+                  </label>
+                  {clip.aiCutout?.enabled && (
+                    <div className="grid grid-cols-2 gap-2 text-[10px] text-slate-400">
+                      <label className="space-y-0.5">
+                        <span>Ngưỡng: {clip.aiCutout.threshold ?? 48}</span>
+                        <input
+                          type="range"
+                          min="15"
+                          max="105"
+                          value={clip.aiCutout.threshold ?? 48}
+                          onChange={(e) =>
+                            onUpdate(clip.id, { aiCutout: { ...clip.aiCutout, threshold: parseInt(e.target.value, 10) } })
+                          }
+                          className="w-full accent-cyan-400 h-1"
+                        />
+                      </label>
+                      <label className="space-y-0.5">
+                        <span>Làm mềm viền: {clip.aiCutout.feather ?? 24}</span>
+                        <input
+                          type="range"
+                          min="6"
+                          max="55"
+                          value={clip.aiCutout.feather ?? 24}
+                          onChange={(e) =>
+                            onUpdate(clip.id, { aiCutout: { ...clip.aiCutout, feather: parseInt(e.target.value, 10) } })
+                          }
+                          className="w-full accent-cyan-400 h-1"
+                        />
+                      </label>
+                    </div>
+                  )}
+                </div>
+
+                {/* Chroma Key */}
                 <div className="flex items-center justify-between">
                   <label className="flex items-center gap-1.5 cursor-pointer font-semibold text-[#00d2b8]">
                     <input
@@ -305,7 +440,7 @@ export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef,
                       }
                       className="accent-[#00d2b8]"
                     />
-                    <Sparkles className="w-3 h-3" /> Công cụ AI: Tách phông xanh
+                    <Sparkles className="w-3 h-3" /> Tách phông xanh (Chroma Key)
                   </label>
                   <input
                     type="color"
@@ -371,15 +506,68 @@ export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef,
               />
             </label>
             {clip.serverMediaId && (
-              <button
-                type="button"
-                disabled={isDenoising}
-                onClick={() => onDenoiseClip?.(clip)}
-                className="w-full py-2 rounded-lg bg-[#00d2b8]/15 border border-[#00d2b8]/50 text-[#00d2b8] hover:bg-[#00d2b8]/25 font-bold text-xs transition disabled:opacity-50"
-              >
-                {isDenoising ? "Đang khử ồn AI (FFmpeg)..." : "✨ Khử ồn & Chuẩn hóa giọng nói (FFmpeg AI)"}
-              </button>
+              <div className="space-y-1.5 pt-1">
+                <button
+                  type="button"
+                  disabled={isDenoising}
+                  onClick={() => onDenoiseClip?.(clip)}
+                  className="w-full py-1.5 rounded-lg bg-[#00d2b8]/15 border border-[#00d2b8]/50 text-[#00d2b8] hover:bg-[#00d2b8]/25 font-bold text-[11px] transition disabled:opacity-50"
+                >
+                  {isDenoising ? "Đang xử lý âm thanh FFmpeg..." : "✨ Khử ồn & Chuẩn hóa giọng nói"}
+                </button>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isDenoising}
+                    onClick={() => onSeparateStem?.(clip, "vocals")}
+                    className="py-1.5 px-2 rounded-lg bg-cyan-500/15 border border-cyan-400/45 text-cyan-200 hover:bg-cyan-500/25 font-bold text-[10px] disabled:opacity-50"
+                  >
+                    🎤 Tách Giọng nói
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDenoising}
+                    onClick={() => onSeparateStem?.(clip, "instrumental")}
+                    className="py-1.5 px-2 rounded-lg bg-amber-500/15 border border-amber-400/45 text-amber-200 hover:bg-amber-500/25 font-bold text-[10px] disabled:opacity-50"
+                  >
+                    🎵 Tách Nhạc nền
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  disabled={isDenoising}
+                  onClick={() => onDetectBeats?.(clip)}
+                  className="w-full py-1.5 rounded-lg bg-fuchsia-500/15 border border-fuchsia-400/45 text-fuchsia-200 hover:bg-fuchsia-500/25 font-bold text-[11px] disabled:opacity-50"
+                >
+                  🥁 Tự bắt nhịp Beat (Auto Beat-Sync)
+                </button>
+              </div>
             )}
+            {/* 3-Band EQ Mixer */}
+            <div className="space-y-1.5 pt-2 border-t border-[#272b33]">
+              <span className="text-[10px] font-bold uppercase text-amber-300">Equalizer 3-Band (Bass / Mid / Treble)</span>
+              {[
+                { k: "eqBass", label: "Bass (Âm trầm)" },
+                { k: "eqMid", label: "Mid (Giọng nói)" },
+                { k: "eqTreble", label: "Treble (Độ sáng)" },
+              ].map((b) => (
+                <label key={b.k} className="block space-y-0.5 text-[10px]">
+                  <div className="flex justify-between">
+                    <span>{b.label}</span>
+                    <span className="text-[#00d2b8] tabular-nums">{clip[b.k] ?? 0} dB</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="-12"
+                    max="12"
+                    step="1"
+                    value={clip[b.k] ?? 0}
+                    onChange={(e) => onUpdate(clip.id, { [b.k]: parseInt(e.target.value, 10) })}
+                    className="w-full accent-[#00d2b8] h-1"
+                  />
+                </label>
+              ))}
+            </div>
             <p className="text-[10px] text-slate-500 leading-relaxed pt-2 border-t border-[#272b33]">
               Mẹo Filmora: Bật <b>Audio Ducking</b> trong tab Hiệu ứng để tự động hạ nhỏ nhạc nền xuống 28% mỗi khi giọng đọc AI hoặc thuyết minh vang lên.
             </p>
@@ -402,23 +590,73 @@ export default function InspectorPanel({ clip, playheadSec = 0, sourceCanvasRef,
                 </button>
               ))}
             </div>
+            {/* Custom .CUBE 3D LUT Loader */}
+            <div className="rounded-lg bg-[#121418] border border-[#2d323c] p-2 space-y-1.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-bold text-amber-300">3D LUT chuẩn (.cube)</span>
+                <label className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#00d2b8]/15 border border-[#00d2b8]/45 text-[#00d2b8] text-[10px] font-bold cursor-pointer">
+                  <Upload className="w-3 h-3" /> Nạp .cube
+                  <input
+                    type="file"
+                    accept=".cube"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      try {
+                        const lut = parseCubeLut(await f.text(), f.name);
+                        onUpdate(clip.id, { customLut: lut, customLutIntensity: 0.85 });
+                      } catch {}
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+              </div>
+              {clip.customLut && (
+                <div className="space-y-1 text-[10px]">
+                  <div className="flex items-center justify-between text-emerald-300">
+                    <span className="truncate">✓ {clip.customLut.name}</span>
+                    <button
+                      type="button"
+                      onClick={() => onUpdate(clip.id, { customLut: null })}
+                      className="text-rose-400 font-bold"
+                    >
+                      Gỡ
+                    </button>
+                  </div>
+                  <input
+                    type="range"
+                    min="0.1"
+                    max="1"
+                    step="0.05"
+                    value={clip.customLutIntensity ?? 0.85}
+                    onChange={(e) => onUpdate(clip.id, { customLutIntensity: parseFloat(e.target.value) })}
+                    className="w-full accent-amber-400 h-1"
+                  />
+                </div>
+              )}
+            </div>
+
             {[
               { k: "brightness", label: "Độ phơi sáng (Brightness)", min: 50, max: 160 },
               { k: "contrast", label: "Độ tương phản (Contrast)", min: 50, max: 180 },
               { k: "saturate", label: "Độ bão hòa (Saturation)", min: 0, max: 200 },
+              { k: "vibrance", label: "Độ rực màu (Vibrance)", min: -50, max: 80 },
+              { k: "temperature", label: "Nhiệt độ màu (Warm/Cool)", min: -60, max: 60 },
+              { k: "tint", label: "Sắc độ (Tint)", min: -40, max: 40 },
               { k: "hue", label: "Tông màu (Hue Shift)", min: -60, max: 60 },
               { k: "sepia", label: "Ấm cổ điển (Sepia)", min: 0, max: 100 },
             ].map((s) => (
               <label key={s.k} className="block space-y-0.5">
                 <div className="flex justify-between">
                   <span>{s.label}</span>
-                  <span className="text-[#00d2b8] tabular-nums">{color[s.k]}</span>
+                  <span className="text-[#00d2b8] tabular-nums">{color[s.k] ?? 0}</span>
                 </div>
                 <input
                   type="range"
                   min={s.min}
                   max={s.max}
-                  value={color[s.k]}
+                  value={color[s.k] ?? (s.k === "brightness" || s.k === "contrast" || s.k === "saturate" ? 100 : 0)}
                   onChange={(e) => updateColor({ [s.k]: parseInt(e.target.value, 10) })}
                   className="w-full accent-[#00d2b8] h-1"
                 />

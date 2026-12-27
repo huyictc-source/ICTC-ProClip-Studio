@@ -9,21 +9,24 @@ export default function ExportModal({
   totalDuration,
   isExporting,
   exportStatus,
+  onExportFastFFmpeg,
   onExportMp4,
   onExportWebm,
   onExportSrt,
   hasSubtitles,
 }) {
-  const [format, setFormat] = useState("mp4"); // "mp4" | "webm"
+  const [format, setFormat] = useState("fast-mp4"); // "fast-mp4" | "mp4" | "webm"
+  const [resolution, setResolution] = useState("1080p"); // "720p" | "1080p" | "4k"
   const [fps, setFps] = useState(60);
-  const [filename, setFilename] = useState(`ICTC_ProClip_${aspectRatio.replace(":", "x")}`);
+  const [filename, setFilename] = useState(`ICTC_Film_${aspectRatio.replace(":", "x")}`);
 
   if (!open) return null;
 
-  const estMb = Math.max(1, Math.round((totalDuration * (fps === 60 ? 1.4 : 0.9))));
+  const estMb = Math.max(1, Math.round(totalDuration * (resolution === "4k" ? 2.8 : resolution === "1080p" ? 1.5 : 0.9)));
 
   const handleStart = () => {
-    if (format === "mp4") onExportMp4(filename, fps);
+    if (format === "fast-mp4") onExportFastFFmpeg?.(resolution, fps, filename);
+    else if (format === "mp4") onExportMp4(filename, fps);
     else onExportWebm(filename);
   };
 
@@ -53,42 +56,66 @@ export default function ExportModal({
             />
           </label>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-3 gap-2">
+            <button
+              type="button"
+              onClick={() => setFormat("fast-mp4")}
+              className={`p-2.5 rounded-lg border text-left transition ${
+                format === "fast-mp4"
+                  ? "border-[#00d2b8] bg-[#00d2b8]/12 text-white"
+                  : "border-[#2d323c] bg-[#14171c] text-slate-400 hover:border-slate-500"
+              }`}
+            >
+              <p className="font-bold flex items-center gap-1 text-white text-[11px]">
+                <Zap className="w-3.5 h-3.5 text-[#00d2b8]" /> Fast FFmpeg 5x
+              </p>
+              <p className="text-[9px] text-slate-400 mt-1">Render Offline 1080p/4K siêu tốc (kèm phụ đề ASS)</p>
+            </button>
+
             <button
               type="button"
               onClick={() => setFormat("mp4")}
-              className={`p-3 rounded-lg border text-left transition ${
+              className={`p-2.5 rounded-lg border text-left transition ${
                 format === "mp4"
                   ? "border-[#00d2b8] bg-[#00d2b8]/10 text-white"
                   : "border-[#2d323c] bg-[#14171c] text-slate-400 hover:border-slate-500"
               }`}
             >
-              <p className="font-bold flex items-center gap-1.5 text-white">
-                <Film className="w-4 h-4 text-[#00d2b8]" /> MP4 (H.264 FFmpeg)
+              <p className="font-bold flex items-center gap-1 text-white text-[11px]">
+                <Film className="w-3.5 h-3.5 text-cyan-400" /> Full Canvas MP4
               </p>
-              <p className="text-[10px] text-slate-400 mt-1">Chuẩn YouTube, TikTok, Facebook • Tăng tốc phần cứng</p>
+              <p className="text-[9px] text-slate-400 mt-1">Ghi đủ Intro 3D, Chữ động, MC, Hiệu ứng FX</p>
             </button>
 
             <button
               type="button"
               onClick={() => setFormat("webm")}
-              className={`p-3 rounded-lg border text-left transition ${
+              className={`p-2.5 rounded-lg border text-left transition ${
                 format === "webm"
                   ? "border-[#00d2b8] bg-[#00d2b8]/10 text-white"
                   : "border-[#2d323c] bg-[#14171c] text-slate-400 hover:border-slate-500"
               }`}
             >
-              <p className="font-bold flex items-center gap-1.5 text-white">
-                <Zap className="w-4 h-4 text-amber-400" /> WebM VP9 (Nhanh)
+              <p className="font-bold flex items-center gap-1 text-white text-[11px]">
+                <Video className="w-3.5 h-3.5 text-amber-400" /> WebM VP9
               </p>
-              <p className="text-[10px] text-slate-400 mt-1">Xuất trực tiếp trên trình duyệt không qua bước chuyển mã</p>
+              <p className="text-[9px] text-slate-400 mt-1">Xuất trực tiếp trình duyệt không chuyển mã</p>
             </button>
           </div>
 
           <div className="grid grid-cols-3 gap-2.5 bg-[#121418] rounded-lg p-3 border border-[#272b33] text-[11px]">
             <div>
               <p className="text-slate-500">Độ phân giải</p>
-              <p className="font-bold text-white mt-0.5">{aspectRatio === "9:16" ? "720 × 1280" : "1280 × 720"} HD</p>
+              <select
+                value={resolution}
+                onChange={(e) => setResolution(e.target.value)}
+                disabled={format !== "fast-mp4"}
+                className="mt-0.5 rounded bg-[#1b1f26] border border-[#2d323c] px-1.5 py-0.5 text-white font-bold disabled:opacity-60"
+              >
+                <option value="720p">720p HD</option>
+                <option value="1080p">1080p Full HD</option>
+                <option value="4k">4K Ultra HD</option>
+              </select>
             </div>
             <div>
               <p className="text-slate-500">Tốc độ khung hình</p>

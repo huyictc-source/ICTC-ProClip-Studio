@@ -317,3 +317,155 @@ def create_preview_proxy(input_path: str, output_path: str) -> str:
         err = proc.stderr.decode("utf-8", errors="ignore")[-260:]
         raise RuntimeError(f"Tạo Proxy 720p lỗi: {err}")
     return output_path
+
+
+def burn_subtitles_to_video(
+    input_path: str,
+    subtitle_path: str,
+    output_path: str,
+    prefer_hw: bool = True,
+) -> Dict[str, Any]:
+    """Burn styled ASS/SRT subtitles directly into a video clip at original resolution via FFmpeg."""
+    if not os.path.exists(input_path):
+        raise RuntimeError("Không tìm thấy video nguồn để chèn phụ đề.")
+    if not os.path.exists(subtitle_path):
+        raise RuntimeError("Không tìm thấy file phụ đề ASS/SRT.")
+
+    # Escape Windows drive colon and backslashes for FFmpeg libass filter syntax
+    escaped = subtitle_path.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
+    is_ass = subtitle_path.lower().endswith(".ass")
+    vf = f"ass='{escaped}'" if is_ass else f"subtitles='{escaped}'"
+
+    encoders = (
+        [
+            ("h264_amf", ["-c:v", "h264_amf", "-quality", "quality", "-b:v", "12M"]),
+            ("libx264", ["-c:v", "libx264", "-preset", "fast", "-crf", "18"]),
+        ]
+        if prefer_hw
+        else [("libx264", ["-c:v", "libx264", "-preset", "fast", "-crf", "18"])]
+    )
+
+    last_err = ""
+    for enc_name, enc_args in encoders:
+        cmd = [
+            FFMPEG_BIN,
+            "-y",
+            "-i",
+            input_path,
+            "-vf",
+            vf,
+            *enc_args,
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "+faststart",
+            output_path,
+        ]
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=360)
+        if proc.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 1024:
+            return {"encoder": enc_name, "size_bytes": os.path.getsize(output_path)}
+        last_err = proc.stderr.decode("utf-8", errors="ignore")[-320:]
+
+    raise RuntimeError(f"FFmpeg chèn phụ đề cứng thất bại: {last_err}")
+
+
+def separate_audio_stem(input_path: str, output_path: str, mode: str = "vocals") -> str:
+    """Offline FFmpeg Mid/Side + Spectral Stem Separation: isolate 'vocals' or 'instrumental' (BGM)."""
+    if mode == "instrumental":
+        # Center-channel phase cancellation removes lead vocals while preserving stereo BGM
+        af = "stereotools=mlev=0.015625:slev=1.0,equalizer=f=120:width_type=o:width=2:g=3,loudnorm=I=-16:TP=-1.5:LRA=11"
+    else:
+        # Center-channel speech isolation + bandpass + spectral denoise + vocal compressor
+        af = (
+            "pan=mono|c0=0.5*c0+0.5*c1,"
+            "highpass=f=150,lowpass=f=4800,"
+            "afftdn=nf=-22,"
+            "acompressor=threshold=-20dB:ratio=3:attack=5:release=60,"
+            "loudnorm=I=-16:TP=-1.5:LRA=11"
+        )
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-i",
+        input_path,
+        "-vn",
+        "-af",
+        af,
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        output_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    if proc.returncode != 0 or not os.path.exists(output_path):
+        err = proc.stderr.decode("utf-8", errors="ignore")[-260:]
+        raise RuntimeError(f"FFmpeg tách {mode} thất bại: {err}")
+    return output_path
+
+
+def detect_audio_beats(input_path: str, sensitivity: float = 1.45, min_gap_sec: float = 0.35) -> Dict[str, Any]:
+    """Fast onset-energy beat detector (Auto Beat-Sync) via FFmpeg 8kHz mono low-pass PCM stream."""
+    import struct
+
+    cmd = [
+        FFMPEG_BIN,
+        "-v",
+        "quiet",
+        "-i",
+        input_path,
+        "-vn",
+        "-af",
+        "lowpass=f=220",
+        "-ac",
+        "1",
+        "-ar",
+        "8000",
+        "-f",
+        "s16le",
+        "pipe:1",
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+    raw = proc.stdout
+    if not raw or len(raw) < 1600:
+        return {"ok": True, "beats": [], "bpm": 0}
+
+    sample_count = len(raw) // 2
+    samples = struct.unpack(f"<{sample_count}h", raw[: sample_count * 2])
+
+    # 50ms energy windows (400 samples @ 8kHz)
+    win = 400
+    energies = []
+    for i in range(0, sample_count - win, win):
+        seg = samples[i : i + win]
+        e = sum(x * x for x in seg) / float(win)
+        energies.append(e)
+
+    if len(energies) < 12:
+        return {"ok": True, "beats": [], "bpm": 0}
+
+    beats: list[float] = []
+    last_beat = -10.0
+    hist_len = 20  # 1.0 second moving average
+    for idx in range(hist_len, len(energies)):
+        local_avg = sum(energies[idx - hist_len : idx]) / float(hist_len)
+        if local_avg < 2000.0:
+            continue
+        if energies[idx] > local_avg * sensitivity and energies[idx] >= energies[idx - 1]:
+            t_sec = round(idx * 0.05, 2)
+            if t_sec - last_beat >= min_gap_sec:
+                beats.append(t_sec)
+                last_beat = t_sec
+
+    bpm = 0
+    if len(beats) >= 3:
+        gaps = [beats[i] - beats[i - 1] for i in range(1, len(beats)) if 0.25 <= beats[i] - beats[i - 1] <= 1.5]
+        if gaps:
+            avg_gap = sum(gaps) / len(gaps)
+            bpm = int(round(60.0 / avg_gap))
+
+    return {"ok": True, "beats": beats[:200], "count": len(beats[:200]), "bpm": bpm}

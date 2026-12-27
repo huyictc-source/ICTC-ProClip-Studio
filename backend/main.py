@@ -25,16 +25,21 @@ from pydantic import BaseModel, Field
 
 from ffmpeg_engine import (
     FFMPEG_BIN,
+    burn_subtitles_to_video,
     create_preview_proxy,
     denoise_audio_track,
+    detect_audio_beats,
     detect_speech_segments,
     extract_waveform_peaks,
     lossless_cut,
     probe_media,
+    separate_audio_stem,
     transcode_to_mp4,
 )
 from license_engine import activate_license, deactivate_license, get_license_status
+from render_engine import render_timeline_fast
 from updater_engine import apply_git_update, check_for_updates, read_version_info
+from whisper_engine import SUPPORTED_MODELS, build_ass_subtitles, transcribe_media_file
 
 logger = logging.getLogger("ictc_film")
 
@@ -564,92 +569,156 @@ async def proxy_video(url: str):
         )
 
 
-_WHISPER_MODELS: Dict[str, Any] = {}
+class BurnSubtitlesRequest(BaseModel):
+    media_id: str = Field(..., min_length=3)
+    cues: List[Dict[str, Any]] = Field(..., min_length=1)
+    style: str = Field(default="karaoke")
+    position: str = Field(default="bottom")
+    font_scale: float = Field(default=1.0)
+    offset_ms: int = Field(default=0)
+    dual_language: bool = Field(default=False)
 
 
-def _get_whisper_model(model_size: str = "base"):
-    from faster_whisper import WhisperModel
-
-    size = model_size if model_size in ("tiny", "base", "small") else "base"
-    if size not in _WHISPER_MODELS:
-        _WHISPER_MODELS[size] = WhisperModel(size, device="cpu", compute_type="int8")
-    return _WHISPER_MODELS[size]
+class TranslateSubtitlesRequest(BaseModel):
+    cues: List[Dict[str, Any]] = Field(..., min_length=1)
+    source_lang: str = Field(default="auto")
+    target_lang: str = Field(default="en")
 
 
-def _transcribe_file_sync(input_path: str, language: str, model_size: str) -> Dict[str, Any]:
-    wav_path = f"{input_path}.16k.wav"
+class FastTimelineRenderRequest(BaseModel):
+    clips: List[Dict[str, Any]] = Field(..., min_length=1)
+    aspect_ratio: str = Field(default="16:9")
+    resolution: str = Field(default="1080p")  # "720p" | "1080p" | "4k"
+    fps: int = Field(default=60)
+    subtitle_cues: List[Dict[str, Any]] = Field(default_factory=list)
+    sub_config: Dict[str, Any] = Field(default_factory=dict)
+
+
+@app.post("/api/audio/separate/{media_id}")
+async def separate_stem_endpoint(media_id: str, mode: str = "vocals"):
+    """Offline Vocal / Instrumental (BGM) Stem Separation via FFmpeg Mid/Side + Spectral filtering."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media trên server.")
+    stem_mode = "instrumental" if mode == "instrumental" else "vocals"
+    out_id = f"{stem_mode}_{uuid.uuid4().hex[:8]}.m4a"
+    out_path = WORKSPACE_MEDIA_DIR / out_id
     try:
-        # Extract clean 16kHz mono PCM audio using bundled or system ffmpeg
-        cmd = [
-            FFMPEG_BIN,
-            "-y",
-            "-i",
-            input_path,
-            "-vn",
-            "-acodec",
-            "pcm_s16le",
-            "-ar",
-            "16000",
-            "-ac",
-            "1",
-            wav_path,
-        ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=90)
-        if proc.returncode != 0 or not os.path.exists(wav_path):
-            err_tail = proc.stderr.decode("utf-8", errors="ignore")[-260:]
-            raise RuntimeError(f"Không tách được âm thanh từ clip (clip có thể không có tiếng): {err_tail}")
+        await asyncio.to_thread(separate_audio_stem, str(src), str(out_path), stem_mode)
+        meta = await asyncio.to_thread(probe_media, str(out_path))
+        return {"ok": True, "mode": stem_mode, "media_id": out_id, "url": f"/api/media/file/{out_id}", **meta}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-        model = _get_whisper_model(model_size)
-        lang_arg = None if language == "auto" else language
-        segments, info = model.transcribe(
-            wav_path,
-            language=lang_arg,
-            word_timestamps=True,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 380},
-        )
 
-        cues: List[Dict[str, Any]] = []
-        all_words: List[Dict[str, Any]] = []
-        for idx, seg in enumerate(segments):
-            seg_text = (seg.text or "").strip()
-            if not seg_text:
+@app.post("/api/audio/detect-beats/{media_id}")
+async def detect_beats_endpoint(media_id: str, sensitivity: float = 1.45):
+    """Auto Beat-Sync: detect musical beat timestamps for snapping cuts & transitions."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media trên server.")
+    try:
+        return await asyncio.to_thread(detect_audio_beats, str(src), sensitivity)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/subtitles/translate")
+async def translate_subtitles_endpoint(req: TranslateSubtitlesRequest):
+    """Translate subtitle cues into a secondary language for Dual-Language subtitles (no paid API key)."""
+    texts = [str(c.get("text") or "").strip() for c in req.cues]
+    translated: List[str] = []
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
+        # Batch lines separated by newline marker to keep HTTP calls minimal and fast
+        batch_size = 12
+        for i in range(0, len(texts), batch_size):
+            batch = texts[i : i + batch_size]
+            joined = "\n".join(batch)
+            if not joined.strip():
+                translated.extend([""] * len(batch))
                 continue
-            seg_words: List[Dict[str, Any]] = []
-            if seg.words:
-                for w in seg.words:
-                    wt = (w.word or "").strip()
-                    if not wt:
-                        continue
-                    w_obj = {
-                        "text": wt,
-                        "start_ms": round(float(w.start) * 1000.0, 1),
-                        "end_ms": round(float(w.end) * 1000.0, 1),
-                    }
-                    seg_words.append(w_obj)
-                    all_words.append(w_obj)
-            cues.append({
-                "id": f"cue-{idx + 1}",
-                "start_ms": round(float(seg.start) * 1000.0, 1),
-                "end_ms": round(float(seg.end) * 1000.0, 1),
-                "text": seg_text,
-                "words": seg_words,
-            })
-
-        return {
-            "ok": True,
-            "language": getattr(info, "language", language),
-            "duration_sec": round(float(getattr(info, "duration", 0.0)), 2),
-            "cues": cues,
-            "words": all_words,
-        }
-    finally:
-        for p in (wav_path, input_path):
             try:
-                if os.path.exists(p):
-                    os.remove(p)
+                r = await client.get(
+                    "https://translate.googleapis.com/translate_a/single",
+                    params={
+                        "client": "gtx",
+                        "sl": req.source_lang or "auto",
+                        "tl": req.target_lang or "en",
+                        "dt": "t",
+                        "q": joined,
+                    },
+                )
+                r.raise_for_status()
+                payload = r.json()
+                full_t = "".join(seg[0] for seg in (payload[0] or []) if seg and seg[0])
+                lines = [ln.strip() for ln in full_t.split("\n")]
+                for idx in range(len(batch)):
+                    translated.append(lines[idx] if idx < len(lines) else batch[idx])
+            except Exception:
+                translated.extend(batch)
+
+    updated_cues = []
+    for cue, sec_txt in zip(req.cues, translated):
+        updated_cues.append({**cue, "text_secondary": sec_txt})
+
+    return {"ok": True, "target_lang": req.target_lang, "cues": updated_cues}
+
+
+@app.post("/api/export/render-timeline")
+async def export_fast_timeline(req: FastTimelineRenderRequest):
+    """Offline Fast FFmpeg Multi-Track Render (720p / 1080p / 4K) — 3-10x faster than realtime!"""
+    uid = uuid.uuid4().hex[:10]
+    out_path = WORKSPACE_MEDIA_DIR / f"fastrender_{uid}.mp4"
+    try:
+        info = await asyncio.to_thread(
+            render_timeline_fast,
+            clips=req.clips,
+            media_dir=WORKSPACE_MEDIA_DIR,
+            output_path=str(out_path),
+            aspect_ratio=req.aspect_ratio,
+            resolution=req.resolution,
+            fps=req.fps,
+            subtitle_cues=req.subtitle_cues,
+            sub_config=req.sub_config,
+            prefer_hw=True,
+        )
+        data = out_path.read_bytes()
+        return Response(
+            content=data,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": f'attachment; filename="ICTC_FastRender_{req.resolution}_{uid}.mp4"',
+                "X-FFmpeg-Encoder": info.get("encoder", "libx264"),
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if out_path.exists():
+            try:
+                out_path.unlink()
             except OSError:
                 pass
+
+
+@app.get("/api/whisper/models")
+async def list_whisper_models():
+    """Return available SYSTRAN/faster-whisper model presets."""
+    return {
+        "ok": True,
+        "engine": "SYSTRAN/faster-whisper",
+        "models": [
+            {"id": "tiny", "label": "Tiny (Siêu nhanh ~75MB)"},
+            {"id": "base", "label": "Base (Chuẩn ~145MB)"},
+            {"id": "small", "label": "Small (Chính xác ~480MB)"},
+            {"id": "medium", "label": "Medium (Rất chính xác ~1.5GB)"},
+            {"id": "turbo", "label": "Large-v3-Turbo (Studio 8x nhanh ~1.6GB)"},
+        ],
+        "supported": sorted(set(SUPPORTED_MODELS.keys())),
+    }
 
 
 @app.post("/api/transcribe")
@@ -657,8 +726,16 @@ async def transcribe_clip(
     file: UploadFile = File(...),
     language: str = Form(default="vi"),
     model_size: str = Form(default="base"),
+    task: str = Form(default="transcribe"),
+    use_batched: bool = Form(default=True),
+    beam_size: int = Form(default=5),
+    max_words_per_cue: int = Form(default=8),
+    hotwords: str = Form(default=""),
+    initial_prompt: str = Form(default=""),
+    vad_min_silence_ms: int = Form(default=380),
+    hallucination_silence_threshold: float = Form(default=1.5),
 ):
-    """Offline Whisper STT: extract audio from uploaded screen clip & return word-level Vietnamese subtitles."""
+    """Upgraded SYSTRAN/faster-whisper STT: BatchedInferencePipeline + Silero VAD + word-level timestamps."""
     ext = os.path.splitext(file.filename or "clip.mp4")[1] or ".mp4"
     with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
         tmp_path = tmp.name
@@ -669,8 +746,20 @@ async def transcribe_clip(
             tmp.write(chunk)
 
     try:
-        result = await asyncio.to_thread(_transcribe_file_sync, tmp_path, language, model_size)
-        return result
+        return await asyncio.to_thread(
+            transcribe_media_file,
+            tmp_path,
+            language=language,
+            model_size=model_size,
+            task=task,
+            use_batched=use_batched,
+            beam_size=beam_size,
+            max_words_per_cue=max_words_per_cue,
+            hotwords=hotwords,
+            initial_prompt=initial_prompt,
+            vad_min_silence_ms=vad_min_silence_ms,
+            hallucination_silence_threshold=hallucination_silence_threshold,
+        )
     except ImportError as exc:
         raise HTTPException(
             status_code=503,
@@ -678,6 +767,99 @@ async def transcribe_clip(
         ) from exc
     except Exception as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    finally:
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+@app.post("/api/transcribe/media/{media_id}")
+async def transcribe_server_media(
+    media_id: str,
+    language: str = Form(default="vi"),
+    model_size: str = Form(default="base"),
+    task: str = Form(default="transcribe"),
+    use_batched: bool = Form(default=True),
+    beam_size: int = Form(default=5),
+    max_words_per_cue: int = Form(default=8),
+    hotwords: str = Form(default=""),
+    initial_prompt: str = Form(default=""),
+    vad_min_silence_ms: int = Form(default=380),
+    hallucination_silence_threshold: float = Form(default=1.5),
+):
+    """Zero-reupload SYSTRAN/faster-whisper STT directly on an uploaded workspace media clip."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy clip trên server.")
+    try:
+        return await asyncio.to_thread(
+            transcribe_media_file,
+            str(src),
+            language=language,
+            model_size=model_size,
+            task=task,
+            use_batched=use_batched,
+            beam_size=beam_size,
+            max_words_per_cue=max_words_per_cue,
+            hotwords=hotwords,
+            initial_prompt=initial_prompt,
+            vad_min_silence_ms=vad_min_silence_ms,
+            hallucination_silence_threshold=hallucination_silence_threshold,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/export/burn-subtitles")
+async def export_burn_subtitles(req: BurnSubtitlesRequest):
+    """Burn styled Karaoke/TikTok/Glass/Cinema .ASS subtitles directly into the original clip via FFmpeg."""
+    safe = os.path.basename(req.media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy clip gốc trên server.")
+
+    meta = await asyncio.to_thread(probe_media, str(src))
+    width = int(meta.get("width") or 1280)
+    height = int(meta.get("height") or 720)
+
+    ass_content = build_ass_subtitles(
+        req.cues,
+        width=width,
+        height=height,
+        style=req.style,
+        position=req.position,
+        font_scale=req.font_scale,
+        offset_ms=req.offset_ms,
+        dual_language=req.dual_language,
+    )
+
+    uid = uuid.uuid4().hex[:10]
+    ass_path = WORKSPACE_MEDIA_DIR / f"sub_{uid}.ass"
+    out_path = WORKSPACE_MEDIA_DIR / f"hardsub_{uid}.mp4"
+    try:
+        ass_path.write_text(ass_content, encoding="utf-8-sig")
+        info = await asyncio.to_thread(burn_subtitles_to_video, str(src), str(ass_path), str(out_path), True)
+        data = out_path.read_bytes()
+        return Response(
+            content=data,
+            media_type="video/mp4",
+            headers={
+                "Content-Disposition": f'attachment; filename="ICTC_Hardsub_{uid}.mp4"',
+                "X-FFmpeg-Encoder": info.get("encoder", "libx264"),
+            },
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        for p in (ass_path, out_path):
+            try:
+                if p.exists():
+                    p.unlink()
+            except OSError:
+                pass
 
 
 # Serve compiled React frontend when running as PC Desktop App (single-port mode on http://127.0.0.1:8001)

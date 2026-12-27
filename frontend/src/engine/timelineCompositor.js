@@ -7,6 +7,7 @@
 
 import { renderIntroFrame } from "../data/introTemplates";
 import { findActiveSubtitleAt } from "../utils/subtitleUtils";
+import { applyCubeLutToCanvas, processAIPortraitCutout } from "./aiPortraitCutout";
 
 function recordHitBox(hitBoxes, id, x, y, w, h, width, height) {
   if (!hitBoxes) return;
@@ -22,11 +23,13 @@ function buildFilterString(color) {
   if (!color) return "none";
   const b = color.brightness ?? 100;
   const c = color.contrast ?? 100;
-  const s = color.saturate ?? 100;
-  const h = color.hue ?? 0;
-  const sep = color.sepia ?? 0;
-  if (b === 100 && c === 100 && s === 100 && h === 0 && sep === 0) return "none";
-  return `brightness(${b}%) contrast(${c}%) saturate(${s}%) hue-rotate(${h}deg) sepia(${sep}%)`;
+  const s = (color.saturate ?? 100) + (color.vibrance ?? 0);
+  const h = (color.hue ?? 0) + (color.tint ?? 0);
+  const temp = color.temperature ?? 0;
+  const sep = Math.max(0, Math.min(100, (color.sepia ?? 0) + (temp > 0 ? temp * 0.55 : 0)));
+  const coolHue = temp < 0 ? temp * 0.35 : 0;
+  if (b === 100 && c === 100 && s === 100 && h === 0 && sep === 0 && coolHue === 0) return "none";
+  return `brightness(${b}%) contrast(${c}%) saturate(${Math.max(0, s)}%) hue-rotate(${Math.round(h + coolHue)}deg) sepia(${Math.round(sep)}%)`;
 }
 
 function drawMediaFitted(ctx, mediaEl, x, y, w, h, fit = "contain") {
@@ -121,6 +124,27 @@ export const SPEED_RAMP_PRESETS = [
   { id: "flash-in", name: "Flash In (Tăng tốc đầu)", mult: (p) => (p < 0.3 ? 2.2 : 1.0) },
 ];
 
+export const KEYFRAME_EASING_CURVES = [
+  { id: "ease-in-out", name: "Smooth (Ease In-Out)" },
+  { id: "linear", name: "Đều (Linear)" },
+  { id: "ease-in", name: "Tăng tốc (Ease In)" },
+  { id: "ease-out", name: "Chậm dần (Ease Out)" },
+  { id: "bounce", name: "Nảy đàn hồi (Bounce)" },
+];
+
+function applyEasing(raw, mode = "ease-in-out") {
+  const t = Math.max(0, Math.min(1, raw));
+  if (mode === "linear") return t;
+  if (mode === "ease-in") return t * t * t;
+  if (mode === "ease-out") return 1 - Math.pow(1 - t, 3);
+  if (mode === "bounce") {
+    const c1 = 1.70158;
+    const c3 = c1 + 1;
+    return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+  }
+  return t * t * (3 - 2 * t);
+}
+
 // Smooth Keyframe Interpolation for Filmora-style custom diamond keyframes on any clip
 export function evaluateKeyframes(clip, localSec) {
   const base = {
@@ -142,8 +166,7 @@ export function evaluateKeyframes(clip, localSec) {
     if (localSec >= a.t && localSec <= b.t) {
       const span = Math.max(0.001, b.t - a.t);
       const raw = (localSec - a.t) / span;
-      // Smoothstep easing between keyframes
-      const p = raw * raw * (3 - 2 * raw);
+      const p = applyEasing(raw, clip.keyframeEasing || "ease-in-out");
       return {
         x: a.x + (b.x - a.x) * p,
         y: a.y + (b.y - a.y) * p,
@@ -491,10 +514,12 @@ function drawSubtitlesTrack(ctx, { width, height, cues, playheadMs, subConfig, h
   const isPortrait = height > width;
   const fontSize = Math.round((isPortrait ? 24 : 28) * (subConfig?.fontScale || 1.0));
   const style = subConfig?.style || "karaoke";
+  const dualLanguage = Boolean(subConfig?.dualLanguage);
+  const secondaryText = dualLanguage ? String(hit.cue?.text_secondary || "").trim() : "";
   const maxWidth = width * 0.88;
 
   ctx.save();
-  ctx.font = `${style === "tiktok" ? "900" : "700"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.font = `${style === "tiktok" || style === "pop" ? "900" : "700"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
   ctx.textAlign = "left";
 
   // Wrap into up to 2 balanced lines
@@ -516,18 +541,27 @@ function drawSubtitlesTrack(ctx, { width, height, cues, playheadMs, subConfig, h
   if (cur.length) lines.push(cur);
 
   const lineH = Math.round(fontSize * 1.32);
+  const secFontSize = Math.max(14, Math.round(fontSize * 0.72));
+  const secH = secondaryText ? Math.round(secFontSize * 1.38) : 0;
   const padX = 24;
   const padY = 12;
   const maxLineW = Math.max(...lines.map((ln) => ctx.measureText(ln.map((w) => w.text).join(" ")).width));
-  const boxW = Math.min(maxWidth, maxLineW + padX * 2);
-  const boxH = lines.length * lineH + padY * 2 - 4;
+  let secW = 0;
+  if (secondaryText) {
+    ctx.save();
+    ctx.font = `700 ${secFontSize}px 'Segoe UI', system-ui, sans-serif`;
+    secW = Math.min(maxWidth - padX * 2, ctx.measureText(secondaryText).width);
+    ctx.restore();
+  }
+  const boxW = Math.min(maxWidth, Math.max(maxLineW, secW) + padX * 2);
+  const boxH = lines.length * lineH + secH + padY * 2 - 4;
 
   const anchorX = (subConfig?.x ?? 0.5) * width;
   const anchorY = (subConfig?.y ?? 0.89) * height;
   const boxX = Math.max(10, Math.min(width - boxW - 10, anchorX - boxW / 2));
   const boxY = Math.max(10, Math.min(height - boxH - 10, anchorY - boxH / 2));
 
-  if (style !== "tiktok") {
+  if (style !== "tiktok" && style !== "cinema" && style !== "pop") {
     ctx.fillStyle = style === "glass" ? "rgba(6, 12, 28, 0.82)" : "rgba(4, 9, 22, 0.80)";
     ctx.strokeStyle = style === "glass" ? "rgba(251, 191, 36, 0.45)" : "rgba(56, 189, 248, 0.45)";
     ctx.lineWidth = 1.5;
@@ -550,27 +584,49 @@ function drawSubtitlesTrack(ctx, { width, height, cues, playheadMs, subConfig, h
 
     for (const w of ln) {
       const ww = ctx.measureText(w.text).width;
-      const highlight = w.active && style !== "glass";
-      if (style === "tiktok") {
+      const highlight = w.active && style !== "glass" && style !== "cinema";
+      ctx.save();
+      if (style === "pop" && highlight) {
+        // Viral CapCut/Submagic active-word pop scale bounce
+        ctx.translate(cursorX + ww / 2, -fontSize * 0.25);
+        ctx.scale(1.18, 1.18);
+        ctx.translate(-(cursorX + ww / 2), fontSize * 0.25);
+      }
+      if (style === "tiktok" || style === "cinema" || style === "pop") {
         ctx.lineJoin = "round";
-        ctx.lineWidth = Math.max(5, Math.round(fontSize * 0.22));
+        ctx.lineWidth = style === "cinema" ? Math.max(3, Math.round(fontSize * 0.14)) : Math.max(5, Math.round(fontSize * 0.22));
         ctx.strokeStyle = "rgba(2, 6, 18, 0.96)";
         ctx.strokeText(w.text, cursorX, 0);
       }
       if (highlight) {
-        ctx.fillStyle = "#fbbf24";
-        ctx.shadowColor = "#fbbf24";
+        ctx.fillStyle = style === "pop" ? "#00f5d4" : "#fbbf24";
+        ctx.shadowColor = style === "pop" ? "#00f5d4" : "#fbbf24";
         ctx.shadowBlur = 14;
       } else {
-        ctx.fillStyle = "#f8fafc";
-        ctx.shadowBlur = style === "tiktok" ? 4 : 0;
-        ctx.shadowColor = "rgba(0,0,0,0.85)";
+        ctx.fillStyle = style === "cinema" ? "#fef3c7" : "#f8fafc";
+        ctx.shadowBlur = style === "tiktok" || style === "cinema" || style === "pop" ? 6 : 0;
+        ctx.shadowColor = "rgba(0,0,0,0.9)";
       }
       ctx.fillText(w.text, cursorX, 0);
+      ctx.restore();
       cursorX += ww + spaceW;
     }
     ctx.restore();
   });
+
+  if (secondaryText) {
+    ctx.save();
+    ctx.font = `700 ${secFontSize}px 'Segoe UI', system-ui, sans-serif`;
+    ctx.textAlign = "center";
+    ctx.lineJoin = "round";
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = "rgba(2, 6, 18, 0.95)";
+    const secY = boxY + padY + lines.length * lineH + secFontSize * 0.85;
+    ctx.strokeText(secondaryText, boxX + boxW / 2, secY, boxW - 20);
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText(secondaryText, boxX + boxW / 2, secY, boxW - 20);
+    ctx.restore();
+  }
 
   recordHitBox(hitBoxes, "__subtitle__", boxX, boxY, boxW, boxH, width, height);
   ctx.restore();
@@ -615,8 +671,8 @@ export function compositeTimelineFrame(canvas, {
       playheadSec < c.start + c.duration
   );
 
-  // Track 1: Main Video / Intro / Image
-  const mainClips = active.filter((c) => c.track === "video");
+  // Track 1+: Main Video / Intro / Image (supports dynamic extra video tracks)
+  const mainClips = active.filter((c) => String(c.track || "").startsWith("video"));
   if (mainClips.length === 0) {
     // Clean empty-stage guide
     ctx.save();
@@ -669,7 +725,11 @@ export function compositeTimelineFrame(canvas, {
         if (clip.flipH || clip.flipV) ctx.scale(clip.flipH ? -1 : 1, clip.flipV ? -1 : 1);
         ctx.translate(-cx, -cy);
         applyMaskClip(ctx, clip.mask || "none", bx, by, boxW, boxH, clip.borderRadius || 0);
-        drawMediaFitted(ctx, el, bx, by, boxW, boxH, clip.fit || "contain");
+        let drawSrc = el;
+        if (clip.customLut?.data) {
+          drawSrc = applyCubeLutToCanvas(drawSrc, clip.customLut, clip.customLutIntensity ?? 0.85);
+        }
+        drawMediaFitted(ctx, drawSrc, bx, by, boxW, boxH, clip.fit || "contain");
         ctx.restore();
         recordHitBox(hitBoxes, clip.id, bx, by, boxW, boxH, width, height);
       }
@@ -689,16 +749,19 @@ export function compositeTimelineFrame(canvas, {
     ctx.restore();
   }
 
-  // Track 2: Overlay / MC / Logo (supports Chroma-Key + direct drag/scale)
-  const overlayClips = active.filter((c) => c.track === "overlay");
+  // Track 2+: Overlay / MC / Logo (supports Chroma-Key + AI Portrait Cutout + .CUBE 3D LUT + Keyframes)
+  const overlayClips = active.filter((c) => String(c.track || "").startsWith("overlay"));
   for (const clip of overlayClips) {
     const el = mediaElementsMap.get(clip.mediaId);
     if (!el || (el.readyState !== undefined && el.readyState < 2)) continue;
     const localSec = Math.max(0, playheadSec - clip.start);
-    const { alpha, scale } = computeTransition(clip, localSec);
+    const kf = evaluateKeyframes(clip, localSec);
+    const { alpha, scale } = computeTransition(clip, localSec, kf.opacity);
 
     let src = el;
-    if (clip.chromaKey?.enabled && chromaKey) {
+    if (clip.aiCutout?.enabled) {
+      src = processAIPortraitCutout(src, clip.aiCutout);
+    } else if (clip.chromaKey?.enabled && chromaKey) {
       const keyed = chromaKey.process(el, {
         enableChromaKey: true,
         keyColor: clip.chromaKey.keyColor || "#00b140",
@@ -710,14 +773,17 @@ export function compositeTimelineFrame(canvas, {
       });
       if (keyed) src = keyed;
     }
+    if (clip.customLut?.data) {
+      src = applyCubeLutToCanvas(src, clip.customLut, clip.customLutIntensity ?? 0.85);
+    }
 
     const mw = src.videoWidth || src.naturalWidth || src.width || 640;
     const mh = src.videoHeight || src.naturalHeight || src.height || 640;
     const ratio = mw / Math.max(1, mh);
-    const targetH = height * 0.46 * (clip.scale ?? 1) * scale;
+    const targetH = height * 0.46 * kf.scale * scale;
     const targetW = targetH * ratio;
-    const cx = (clip.x ?? 0.82) * width;
-    const cy = (clip.y ?? 0.72) * height;
+    const cx = kf.x * width;
+    const cy = kf.y * height;
     const bx = cx - targetW / 2;
     const by = cy - targetH / 2;
 
@@ -732,9 +798,44 @@ export function compositeTimelineFrame(canvas, {
     recordHitBox(hitBoxes, clip.id, bx, by, targetW, targetH, width, height);
   }
 
-  // Track 3: Text / Lower-Third / Callout
-  const textClips = active.filter((c) => c.track === "text");
+  // Track 3+: Text / Lower-Third / Callout / Privacy Blur & Mosaic Motion-Tracked Overlay
+  const textClips = active.filter((c) => String(c.track || "").startsWith("text"));
   for (const clip of textClips) {
+    if (clip.kind === "blur") {
+      const localSec = Math.max(0, playheadSec - clip.start);
+      const kf = evaluateKeyframes(clip, localSec);
+      const bw = Math.max(48, Math.round(width * 0.24 * kf.scale));
+      const bh = Math.max(36, Math.round(height * 0.16 * kf.scale));
+      const bx = Math.max(0, Math.min(width - bw, Math.round(kf.x * width - bw / 2)));
+      const by = Math.max(0, Math.min(height - bh, Math.round(kf.y * height - bh / 2)));
+      ctx.save();
+      ctx.beginPath();
+      if (clip.blurShape === "ellipse") {
+        ctx.ellipse(bx + bw / 2, by + bh / 2, bw / 2, bh / 2, 0, 0, Math.PI * 2);
+      } else {
+        ctx.roundRect(bx, by, bw, bh, 12);
+      }
+      ctx.clip();
+      if (clip.blurMode === "mosaic") {
+        const block = Math.max(8, Math.min(28, clip.blurStrength || 14));
+        const sw = Math.max(4, Math.floor(bw / block));
+        const sh = Math.max(4, Math.floor(bh / block));
+        const tmp = document.createElement("canvas");
+        tmp.width = sw;
+        tmp.height = sh;
+        const tctx = tmp.getContext("2d");
+        tctx.imageSmoothingEnabled = false;
+        tctx.drawImage(canvas, bx, by, bw, bh, 0, 0, sw, sh);
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(tmp, 0, 0, sw, sh, bx, by, bw, bh);
+      } else {
+        ctx.filter = `blur(${Math.max(6, Math.min(36, clip.blurStrength || 18))}px)`;
+        ctx.drawImage(canvas, bx, by, bw, bh, bx, by, bw, bh);
+      }
+      ctx.restore();
+      recordHitBox(hitBoxes, clip.id, bx, by, bw, bh, width, height);
+      continue;
+    }
     drawTextLayer(ctx, {
       clip,
       width,

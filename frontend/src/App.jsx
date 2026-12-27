@@ -85,7 +85,7 @@ const INITIAL_CLIPS = [
 
 export default function App() {
   // App Metadata, License & Auto-Update state
-  const [appInfo, setAppInfo] = useState({ app_name: "ICTC Film", version: "2.4.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
+  const [appInfo, setAppInfo] = useState({ app_name: "ICTC Film", version: "2.6.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
   const [license, setLicense] = useState({ status: "trial", trial_days_left: 7, machine_id: "ICTC-LOADING", can_export_hd: true });
   const [updateInfo, setUpdateInfo] = useState(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
@@ -137,7 +137,19 @@ export default function App() {
   const [ttsVoice, setTtsVoice] = useState("vi-VN-NamMinhNeural");
   const [ttsRate, setTtsRate] = useState("+0%");
   const [isBusyAI, setIsBusyAI] = useState(false);
-  const [whisperModel, setWhisperModel] = useState("base");
+  const [isBurningSubs, setIsBurningSubs] = useState(false);
+  const [isTranslatingSubs, setIsTranslatingSubs] = useState(false);
+  const [dualLanguageSubs, setDualLanguageSubs] = useState(false);
+  const [extraTracks, setExtraTracks] = useState([]);
+  const [whisperConfig, setWhisperConfig] = useState({
+    model: "base",
+    language: "vi",
+    task: "transcribe",
+    useBatched: true,
+    maxWords: 8,
+    hotwords: "",
+  });
+  const [lastWhisperInfo, setLastWhisperInfo] = useState(null);
 
   const [subtitleCues, setSubtitleCues] = useState([]);
   const [subStyle, setSubStyle] = useState("karaoke");
@@ -186,6 +198,7 @@ export default function App() {
     style: subStyle,
     fontScale: subFontScale,
     offsetMs: subOffsetMs,
+    dualLanguage: dualLanguageSubs,
     x: subPosXY.x,
     y: subPosition === "top" ? 0.11 : subPosition === "middle" ? 0.5 : subPosXY.y,
     visible: true,
@@ -935,18 +948,32 @@ export default function App() {
     }
   };
 
-  // Offline Whisper Transcription from any video/audio in Media Bin
-  const handleTranscribeMedia = async (item) => {
-    if (!item?.file) return;
+  // Upgraded SYSTRAN/faster-whisper Transcription (BatchedInferencePipeline + Silero VAD + Zero-Reupload)
+  const handleTranscribeMedia = async (item, cfgOverride = null) => {
+    if (!item?.file && !item?.serverMediaId) return;
+    const cfg = cfgOverride || whisperConfig;
     setErrorMsg("");
     setIsBusyAI(true);
-    setStatusText(`🎙️ Whisper AI đang tách phụ đề tiếng Việt từ ${item.name}...`);
+    setStatusText(
+      `🎙️ SYSTRAN/faster-whisper (${cfg.model}${cfg.useBatched ? " • Batched 4x" : ""}) đang tách phụ đề từ ${item.name}...`
+    );
     try {
       const form = new FormData();
-      form.append("file", item.file);
-      form.append("language", "vi");
-      form.append("model_size", whisperModel);
-      const res = await fetch("/api/transcribe", { method: "POST", body: form });
+      form.append("language", cfg.language || "vi");
+      form.append("model_size", cfg.model || "base");
+      form.append("task", cfg.task || "transcribe");
+      form.append("use_batched", String(cfg.useBatched !== false));
+      form.append("max_words_per_cue", String(cfg.maxWords || (aspectRatio === "9:16" ? 5 : 8)));
+      form.append("hotwords", cfg.hotwords || "");
+
+      let endpoint = "/api/transcribe";
+      if (item.serverMediaId) {
+        endpoint = `/api/transcribe/media/${encodeURIComponent(item.serverMediaId)}`;
+      } else {
+        form.append("file", item.file);
+      }
+
+      const res = await fetch(endpoint, { method: "POST", body: form });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không thể nhận diện giọng nói.");
 
@@ -958,14 +985,331 @@ export default function App() {
         start_ms: w.start_ms + offsetMs,
         end_ms: w.end_ms + offsetMs,
       }));
-      const built = shiftedWords.length ? buildCuesFromWords(shiftedWords, aspectRatio === "9:16" ? 7 : 10) : data.cues || [];
+      const maxW = cfg.maxWords || (aspectRatio === "9:16" ? 5 : 8);
+      const built = shiftedWords.length
+        ? buildCuesFromWords(shiftedWords, maxW)
+        : (data.cues || []).map((c) => ({
+            ...c,
+            start_ms: c.start_ms + offsetMs,
+            end_ms: c.end_ms + offsetMs,
+          }));
+
       setSubtitleCues(built);
-      setLeftTab("subtitles");
-      setStatusText(`✅ Whisper đã tự động tạo ${built.length} câu phụ đề từ ${item.name}!`);
+      setLastWhisperInfo({
+        model: data.model || cfg.model,
+        language: data.language || cfg.language,
+        batched: data.batched,
+        device: data.device,
+      });
+      setLeftTab("fx");
+      setStatusText(
+        `✅ Faster-Whisper (${data.model || cfg.model}, ${data.device || "cpu"}) đã tạo ${built.length} câu phụ đề khớp từng từ từ ${item.name}!`
+      );
     } catch (e) {
       setErrorMsg(e.message);
     } finally {
       setIsBusyAI(false);
+    }
+  };
+
+  // Direct FFmpeg ASS Hardsub Burn-in (exports original HD/4K clip with styled Karaoke/TikTok subtitles)
+  const handleBurnSubtitlesToClip = async (item) => {
+    if (!item?.serverMediaId || !subtitleCues.length) return;
+    setErrorMsg("");
+    setIsBurningSubs(true);
+    setStatusText(`🎬 FFmpeg đang chèn cứng ${subtitleCues.length} câu phụ đề (.ASS) vào ${item.name}...`);
+    try {
+      const placed = clipsRef.current.find((c) => c.mediaId === item.id);
+      const clipOffsetMs = placed ? placed.start * 1000 : 0;
+      // Convert timeline cues back to clip-relative timestamps
+      const relativeCues = subtitleCues
+        .map((c) => ({
+          ...c,
+          start_ms: Math.max(0, c.start_ms - clipOffsetMs),
+          end_ms: Math.max(200, c.end_ms - clipOffsetMs),
+          words: (c.words || []).map((w) => ({
+            ...w,
+            start_ms: Math.max(0, w.start_ms - clipOffsetMs),
+            end_ms: Math.max(50, w.end_ms - clipOffsetMs),
+          })),
+        }))
+        .filter((c) => c.end_ms > c.start_ms);
+
+      const res = await fetch("/api/export/burn-subtitles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          media_id: item.serverMediaId,
+          cues: relativeCues,
+          style: subStyle,
+          position: subPosition,
+          font_scale: subFontScale,
+          offset_ms: subOffsetMs,
+          dual_language: dualLanguageSubs,
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "FFmpeg chèn phụ đề cứng thất bại.");
+      }
+      const enc = res.headers.get("X-FFmpeg-Encoder") || "h264";
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const fname = `ICTC_Subtitled_${Date.now()}.mp4`;
+      setLastExportUrl(url);
+      setLastExportName(fname);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      a.click();
+      setStatusText(`✅ Đã xuất clip kèm phụ đề cứng ASS (${enc}) giữ nguyên độ phân giải gốc!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBurningSubs(false);
+    }
+  };
+
+  // Descript / Premiere Style Text-Based Video Editing: delete a subtitle cue -> auto-cut & ripple Timeline!
+  const handleTextCutCue = (cue) => {
+    if (!cue) return;
+    const cutStart = Math.max(0, cue.start_ms / 1000);
+    const cutEnd = Math.max(cutStart + 0.15, cue.end_ms / 1000);
+    const gap = Number((cutEnd - cutStart).toFixed(2));
+
+    commitClips((prev) => {
+      const next = [];
+      for (const c of prev) {
+        const cEnd = c.start + c.duration;
+        if (cEnd <= cutStart + 0.02) {
+          next.push(c);
+        } else if (c.start >= cutEnd - 0.02) {
+          next.push({ ...c, start: Number(Math.max(0, c.start - gap).toFixed(2)) });
+        } else {
+          // Clip overlaps the deleted text span -> keep left & right halves, ripple right half left
+          if (cutStart - c.start >= 0.15) {
+            next.push({ ...c, duration: Number((cutStart - c.start).toFixed(2)) });
+          }
+          if (cEnd - cutEnd >= 0.15) {
+            const rightOffset = Number(((c.mediaOffset || 0) + (cutEnd - c.start)).toFixed(2));
+            next.push({
+              ...c,
+              id: `${c.id}-r-${Date.now().toString().slice(-4)}`,
+              start: Number(cutStart.toFixed(2)),
+              duration: Number((cEnd - cutEnd).toFixed(2)),
+              mediaOffset: rightOffset,
+            });
+          }
+        }
+      }
+      return next;
+    });
+
+    // Remove the deleted cue and ripple subsequent subtitle timestamps left
+    const gapMs = Math.round(gap * 1000);
+    setSubtitleCues((prev) =>
+      prev
+        .filter((s) => s.id !== cue.id)
+        .map((s) => {
+          if (s.start_ms >= cue.end_ms - 30) {
+            return {
+              ...s,
+              start_ms: Math.max(0, s.start_ms - gapMs),
+              end_ms: Math.max(200, s.end_ms - gapMs),
+              words: (s.words || []).map((w) => ({
+                ...w,
+                start_ms: Math.max(0, w.start_ms - gapMs),
+                end_ms: Math.max(50, w.end_ms - gapMs),
+              })),
+            };
+          }
+          return s;
+        })
+    );
+    setStatusText(`✂️ Dựng bằng văn bản: đã xóa câu "${cue.text.slice(0, 28)}..." và cắt dồn ${gap}s trên Timeline!`);
+  };
+
+  // Dual-Language Subtitle Auto-Translation
+  const handleTranslateSubtitles = async (targetLang = "en") => {
+    if (!subtitleCues.length) return;
+    setErrorMsg("");
+    setIsTranslatingSubs(true);
+    setStatusText(`🌐 Đang dịch ${subtitleCues.length} câu phụ đề sang ngôn ngữ song ngữ (${targetLang.toUpperCase()})...`);
+    try {
+      const res = await fetch("/api/subtitles/translate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cues: subtitleCues, source_lang: "auto", target_lang: targetLang }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể dịch phụ đề.");
+      setSubtitleCues(data.cues || subtitleCues);
+      setDualLanguageSubs(true);
+      setStatusText(`✅ Đã dịch & bật phụ đề song ngữ (${targetLang.toUpperCase()}) thành công!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsTranslatingSubs(false);
+    }
+  };
+
+  // AI Vocal / Instrumental (BGM) Stem Separation via FFmpeg
+  const handleSeparateStem = async (clip, mode = "vocals") => {
+    if (!clip?.serverMediaId) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText(`🎧 FFmpeg đang tách riêng ${mode === "vocals" ? "Giọng nói (Vocals)" : "Nhạc nền (Instrumental)"}...`);
+    try {
+      const res = await fetch(`/api/audio/separate/${encodeURIComponent(clip.serverMediaId)}?mode=${mode}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Tách âm thanh thất bại.");
+      const id = `stem-${mode}-${Date.now()}`;
+      const audioEl = new Audio(data.url);
+      audioEl.preload = "auto";
+      mediaElementsRef.current.set(id, audioEl);
+      commitClips((prev) => [
+        ...prev.map((c) => (c.id === clip.id ? { ...c, volume: 0 } : c)),
+        {
+          id: `aud-stem-${Date.now()}`,
+          track: "audio",
+          kind: "audio",
+          mediaId: id,
+          serverMediaId: data.media_id,
+          name: `${mode === "vocals" ? "🎤 Giọng nói" : "🎵 Nhạc nền"} (${clip.name})`,
+          start: clip.start,
+          duration: clip.duration,
+          mediaOffset: clip.mediaOffset || 0,
+          volume: 1,
+        },
+      ]);
+      setStatusText(`✅ Đã tách ${mode === "vocals" ? "Giọng nói" : "Nhạc nền"} xuống Track 5!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // Auto Beat-Sync Detector -> populates Timeline Beat Markers
+  const handleDetectBeats = async (clip) => {
+    if (!clip?.serverMediaId) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("🥁 Đang phân tích nhịp trống (Auto Beat-Sync)...");
+    try {
+      const res = await fetch(`/api/audio/detect-beats/${encodeURIComponent(clip.serverMediaId)}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không thể bắt nhịp Beat.");
+      const shifted = (data.beats || []).map((b) => Number((b + clip.start).toFixed(2)));
+      setBeatMarkers((prev) => Array.from(new Set([...prev, ...shifted])).sort((a, b) => a - b));
+      setStatusText(`✅ Đã tự động bắt ${shifted.length} nhịp Beat (~${data.bpm || 120} BPM) lên Timeline!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  // Add Privacy Blur / Mosaic Motion-Tracked Box to Track 3
+  const handleAddBlurClip = (blurMode = "gaussian") => {
+    const clip = {
+      id: `blur-${Date.now()}`,
+      track: "text",
+      kind: "blur",
+      blurMode,
+      blurShape: "rect",
+      blurStrength: 18,
+      name: blurMode === "mosaic" ? "🔲 Che Mosaic" : "🌫️ Làm mờ Che mặt",
+      start: Number(playheadRef.current.toFixed(2)),
+      duration: 4,
+      x: 0.5,
+      y: 0.45,
+      scale: 1,
+      opacity: 1,
+      keyframes: [],
+      keyframeEasing: "ease-in-out",
+    };
+    commitClips((prev) => [...prev, clip]);
+    setSelectedClipId(clip.id);
+    setStatusText(`✅ Đã thêm ${clip.name} — kéo thả trên Preview & bấm "+ ◆ Mốc" để bám chuyển động!`);
+  };
+
+  // Dynamic Multi-Track & Compound Clip Grouping
+  const handleAddExtraTrack = (type = "video") => {
+    const idx = extraTracks.filter((t) => t.type === type).length + 2;
+    const id = `${type}_${idx}`;
+    const label = type === "audio" ? `A${idx} • Âm thanh phụ` : `V${idx} • Video phụ`;
+    setExtraTracks((prev) => [...prev, { id, type, label }]);
+    setStatusText(`✅ Đã thêm Track mới: ${label}`);
+  };
+
+  const handleCompoundSelected = () => {
+    const sel = clips.find((c) => c.id === selectedClipId);
+    if (!sel) return;
+    const groupId = `grp-${Date.now().toString().slice(-4)}`;
+    const s = sel.start;
+    const e = sel.start + sel.duration;
+    let count = 0;
+    commitClips((prev) =>
+      prev.map((c) => {
+        if (c.start < e && c.start + c.duration > s) {
+          count++;
+          return { ...c, groupId, name: c.name.startsWith("📦 ") ? c.name : `📦 ${c.name}` };
+        }
+        return c;
+      })
+    );
+    setStatusText(`📦 Đã gộp ${count} clip thành Compound Group (${groupId})!`);
+  };
+
+  // Offline Fast FFmpeg Multi-Track Render (720p / 1080p / 4K — 3-10x faster than realtime!)
+  const handleFastFFmpegRender = async (resolution = "1080p", fps = 60, customName = "ICTC_Film") => {
+    if (!license?.can_export_hd) {
+      setShowLicenseModal(true);
+      return;
+    }
+    setErrorMsg("");
+    setIsExporting(true);
+    setExportStatus(`⚡ FFmpeg Fast Render ${resolution.toUpperCase()} ${fps}fps (không cần chờ thời gian thực)...`);
+    try {
+      const res = await fetch("/api/export/render-timeline", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          clips: clipsRef.current,
+          aspect_ratio: aspectRatio,
+          resolution,
+          fps,
+          subtitle_cues: subtitleCuesRef.current,
+          sub_config: {
+            style: subStyle,
+            position: subPosition,
+            fontScale: subFontScale,
+            offsetMs: subOffsetMs,
+            dualLanguage: dualLanguageSubs,
+          },
+        }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "FFmpeg Fast Render thất bại.");
+      }
+      const enc = res.headers.get("X-FFmpeg-Encoder") || "h264";
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const fname = `${customName || "ICTC_Film"}_${resolution}_${Date.now()}.mp4`;
+      setLastExportUrl(url);
+      setLastExportName(fname);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fname;
+      a.click();
+      setStatusText(`✅ FFmpeg Fast Render ${resolution.toUpperCase()} (${enc}) hoàn tất siêu tốc!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsExporting(false);
+      setExportStatus("");
     }
   };
 
@@ -1388,6 +1732,10 @@ export default function App() {
         totalDuration={totalDuration}
         isExporting={isExporting}
         exportStatus={exportStatus}
+        onExportFastFFmpeg={async (res, fps, name) => {
+          await handleFastFFmpegRender(res, fps, name);
+          setShowExportModal(false);
+        }}
         onExportMp4={async () => {
           await handleExportProject(true);
           setShowExportModal(false);
@@ -1607,14 +1955,16 @@ export default function App() {
                 <div className="flex items-center justify-between text-[11px] text-slate-400">
                   <span>Kho Media ({mediaBin.length})</span>
                   <select
-                    value={whisperModel}
-                    onChange={(e) => setWhisperModel(e.target.value)}
+                    value={whisperConfig.model}
+                    onChange={(e) => setWhisperConfig((prev) => ({ ...prev, model: e.target.value }))}
                     className="rounded bg-slate-950 border border-slate-700 px-1.5 py-0.5 text-[10px] text-slate-200"
-                    title="Độ chính xác Whisper"
+                    title="Độ chính xác SYSTRAN/faster-whisper"
                   >
-                    <option value="tiny">Whisper Nhanh</option>
-                    <option value="base">Whisper Chuẩn</option>
-                    <option value="small">Whisper Chính xác</option>
+                    <option value="tiny">Whisper Tiny (Nhanh)</option>
+                    <option value="base">Whisper Base (Chuẩn)</option>
+                    <option value="small">Whisper Small (Chính xác)</option>
+                    <option value="medium">Whisper Medium (Cao)</option>
+                    <option value="turbo">Whisper Large-v3-Turbo</option>
                   </select>
                 </div>
 
@@ -1837,6 +2187,22 @@ export default function App() {
                     <p className="text-[11px] font-bold text-amber-300">➔ Mũi tên chỉ dẫn</p>
                     <p className="text-[9px] text-slate-400 mt-0.5">Xoay &amp; kéo thả tự do</p>
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddBlurClip("gaussian")}
+                    className="p-2.5 rounded-xl glass-card border text-left"
+                  >
+                    <p className="text-[11px] font-bold text-cyan-300">🌫️ Làm mờ Che mặt</p>
+                    <p className="text-[9px] text-slate-400 mt-0.5">Gaussian Blur + Tracking</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleAddBlurClip("mosaic")}
+                    className="p-2.5 rounded-xl glass-card border text-left"
+                  >
+                    <p className="text-[11px] font-bold text-purple-300">🔲 Che Mosaic</p>
+                    <p className="text-[9px] text-slate-400 mt-0.5">Che thông tin nhạy cảm</p>
+                  </button>
                 </div>
               </div>
             )}
@@ -1901,6 +2267,20 @@ export default function App() {
                   subtitleSource="custom"
                   onSourceChange={() => {}}
                   cues={subtitleCues}
+                  onTextCutCue={handleTextCutCue}
+                  onSeekToSec={(sec) => handleSeek(sec)}
+                  dualLanguage={dualLanguageSubs}
+                  onDualLanguageChange={setDualLanguageSubs}
+                  onTranslateSubtitles={handleTranslateSubtitles}
+                  isTranslating={isTranslatingSubs}
+                  mediaBin={mediaBin}
+                  whisperConfig={whisperConfig}
+                  onWhisperConfigChange={setWhisperConfig}
+                  onTranscribeMedia={handleTranscribeMedia}
+                  onBurnSubtitles={handleBurnSubtitlesToClip}
+                  isBusyAI={isBusyAI}
+                  isBurning={isBurningSubs}
+                  lastWhisperInfo={lastWhisperInfo}
                   onUpdateCue={(id, patch) =>
                     setSubtitleCues((prev) =>
                       prev.map((c) => {
@@ -2070,6 +2450,8 @@ export default function App() {
             sourceCanvasRef={canvasRef}
             onUpdate={handleUpdateClip}
             onDenoiseClip={handleDenoiseClip}
+            onSeparateStem={handleSeparateStem}
+            onDetectBeats={handleDetectBeats}
             isDenoising={isBusyAI}
           />
         </aside>
@@ -2117,6 +2499,9 @@ export default function App() {
         onToggleTrackState={handleToggleTrackState}
         magneticSnap={magneticSnap}
         onToggleMagneticSnap={() => setMagneticSnap((v) => !v)}
+        extraTracks={extraTracks}
+        onAddExtraTrack={handleAddExtraTrack}
+        onCompoundSelected={handleCompoundSelected}
       />
     </div>
   );
