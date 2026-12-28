@@ -7,7 +7,7 @@
 
 import { renderIntroFrame } from "../data/introTemplates";
 import { findActiveSubtitleAt } from "../utils/subtitleUtils";
-import { applyCubeLutToCanvas, processAIPortraitCutout } from "./aiPortraitCutout";
+import { applyCubeLutToCanvas, applyProColorPipeline, hasActiveProColor, processAIPortraitCutout } from "./aiPortraitCutout";
 
 function recordHitBox(hitBoxes, id, x, y, w, h, width, height) {
   if (!hitBoxes) return;
@@ -285,6 +285,97 @@ function applyMaskClip(ctx, mask, bx, by, boxW, boxH, radius = 0) {
   }
 }
 
+export const ANIMATIONS_IN = [
+  { id: "none", name: "Không" },
+  { id: "fade-in", name: "Mờ hiện (Fade In)" },
+  { id: "pop-in", name: "Nảy bật (Pop Bounce)" },
+  { id: "zoom-in", name: "Phóng vào (Zoom In)" },
+  { id: "zoom-out-in", name: "Thu vào (Zoom Drop)" },
+  { id: "slide-left", name: "Trượt từ Trái" },
+  { id: "slide-right", name: "Trượt từ Phải" },
+  { id: "slide-up", name: "Trượt từ Dưới" },
+  { id: "slide-down", name: "Trượt từ Trên" },
+  { id: "spin-in", name: "Xoay lốc (Spin In)" },
+  { id: "shake-in", name: "Rung mạnh (Shake)" },
+  { id: "glitch-in", name: "Nhiễu Glitch" },
+];
+
+export const ANIMATIONS_OUT = [
+  { id: "none", name: "Không" },
+  { id: "fade-out", name: "Mờ dần (Fade Out)" },
+  { id: "zoom-out", name: "Thu nhỏ biến mất" },
+  { id: "pop-out", name: "Nảy biến mất" },
+  { id: "slide-left-out", name: "Trượt ra Trái" },
+  { id: "slide-right-out", name: "Trượt ra Phải" },
+  { id: "slide-down-out", name: "Rơi xuống" },
+  { id: "spin-out", name: "Xoay biến mất" },
+];
+
+export const ANIMATIONS_COMBO = [
+  { id: "none", name: "Không" },
+  { id: "pendulum", name: "Con lắc (Pendulum)" },
+  { id: "heartbeat", name: "Nhịp tim (Heartbeat)" },
+  { id: "wobble", name: "Lắc lư (Wobble)" },
+  { id: "float-wave", name: "Bồng bềnh (Wave)" },
+  { id: "zoom-breathe", name: "Nhịp thở (Breathe)" },
+  { id: "shake-beat", name: "Rung theo nhịp" },
+  { id: "bounce-loop", name: "Nảy liên tục" },
+  { id: "tilt-3d", name: "Nghiêng điện ảnh" },
+  { id: "glitch-pulse", name: "Xung Glitch" },
+  { id: "flash-strobe", name: "Chớp sân khấu" },
+];
+
+function computeInOutComboAnim(clip, localSec) {
+  const dur = Math.max(0.2, clip.duration || 1);
+  const inDur = Math.min(0.6, dur * 0.3);
+  const outDur = Math.min(0.6, dur * 0.3);
+  let alpha = 1, scale = 1, dx = 0, dy = 0, rot = 0;
+
+  const aIn = clip.animIn || "none";
+  if (aIn !== "none" && localSec < inDur) {
+    const t = Math.max(0, Math.min(1, localSec / inDur));
+    const ease = 1 - Math.pow(1 - t, 3);
+    if (aIn === "fade-in") alpha *= ease;
+    else if (aIn === "pop-in") { alpha *= ease; scale *= 0.4 + 0.6 * (1 + Math.sin(t * Math.PI) * 0.25); }
+    else if (aIn === "zoom-in") { alpha *= ease; scale *= 0.65 + 0.35 * ease; }
+    else if (aIn === "zoom-out-in") { alpha *= ease; scale *= 1.4 - 0.4 * ease; }
+    else if (aIn === "slide-left") { alpha *= ease; dx -= (1 - ease) * 200; }
+    else if (aIn === "slide-right") { alpha *= ease; dx += (1 - ease) * 200; }
+    else if (aIn === "slide-up") { alpha *= ease; dy += (1 - ease) * 160; }
+    else if (aIn === "slide-down") { alpha *= ease; dy -= (1 - ease) * 160; }
+    else if (aIn === "spin-in") { alpha *= ease; scale *= 0.5 + 0.5 * ease; rot += (1 - ease) * -180; }
+    else if (aIn === "shake-in") { dx += Math.sin(t * 36) * (1 - t) * 26; }
+    else if (aIn === "glitch-in") { dx += (Math.sin(t * 70) > 0 ? 1 : -1) * (1 - t) * 32; alpha *= Math.min(1, t * 2); }
+  }
+
+  const aOut = clip.animOut || "none";
+  if (aOut !== "none" && localSec > dur - outDur) {
+    const t = Math.max(0, Math.min(1, (dur - localSec) / outDur));
+    const ease = t * t * (3 - 2 * t);
+    if (aOut === "fade-out") alpha *= ease;
+    else if (aOut === "zoom-out") { alpha *= ease; scale *= 0.55 + 0.45 * ease; }
+    else if (aOut === "pop-out") { alpha *= ease; scale *= 0.3 + 0.8 * ease; }
+    else if (aOut === "slide-left-out") { alpha *= ease; dx -= (1 - ease) * 200; }
+    else if (aOut === "slide-right-out") { alpha *= ease; dx += (1 - ease) * 200; }
+    else if (aOut === "slide-down-out") { alpha *= ease; dy += (1 - ease) * 160; }
+    else if (aOut === "spin-out") { alpha *= ease; scale *= ease; rot += (1 - ease) * 180; }
+  }
+
+  const combo = clip.animCombo || "none";
+  if (combo === "pendulum") rot += Math.sin(localSec * 3.5) * 9;
+  else if (combo === "heartbeat") scale *= 1 + Math.pow(Math.max(0, Math.sin(localSec * 5.2)), 4) * 0.1;
+  else if (combo === "wobble") { rot += Math.sin(localSec * 6) * 5; dx += Math.cos(localSec * 6) * 8; }
+  else if (combo === "float-wave") dy += Math.sin(localSec * 2.6) * 14;
+  else if (combo === "zoom-breathe") scale *= 1 + Math.sin(localSec * 2.2) * 0.06;
+  else if (combo === "shake-beat") { dx += Math.sin(localSec * 22) * 5; dy += Math.cos(localSec * 19) * 4; }
+  else if (combo === "bounce-loop") dy -= Math.abs(Math.sin(localSec * 4.2)) * 18;
+  else if (combo === "tilt-3d") rot += Math.sin(localSec * 1.8) * 4;
+  else if (combo === "glitch-pulse" && Math.sin(localSec * 9) > 0.85) dx += 14;
+  else if (combo === "flash-strobe" && Math.sin(localSec * 12) > 0.85) alpha *= 0.65;
+
+  return { alpha, scale, dx, dy, rot };
+}
+
 function computeMotionPreset(clip, localSec) {
   const dur = Math.max(0.2, clip.duration || 1);
   const p = Math.max(0, Math.min(1, localSec / dur));
@@ -433,8 +524,9 @@ function drawTextLayer(ctx, { clip, width, height, localSec, hitBoxes }) {
   const fontSize = Math.round(baseFont * finalScale);
   const text = clip.text || "TIÊU ĐỀ MỚI";
   const subtext = clip.subtext || "";
+  const fontFam = clip.fontFamily ? `'${clip.fontFamily}', 'Segoe UI', system-ui, sans-serif` : `'Segoe UI', system-ui, sans-serif`;
 
-  ctx.font = `${clip.style === "sticker" ? "900" : "800"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
+  ctx.font = `${clip.style === "sticker" ? "900" : "800"} ${fontSize}px ${fontFam}`;
   const textW = Math.min(width * 0.86, ctx.measureText(text).width);
   const padX = clip.style === "sticker" ? 18 : 22;
   const padY = clip.style === "sticker" ? 10 : 14;
@@ -519,7 +611,8 @@ function drawSubtitlesTrack(ctx, { width, height, cues, playheadMs, subConfig, h
   const maxWidth = width * 0.88;
 
   ctx.save();
-  ctx.font = `${style === "tiktok" || style === "pop" ? "900" : "700"} ${fontSize}px 'Segoe UI', system-ui, sans-serif`;
+  const subFontFam = subConfig?.fontFamily ? `'${subConfig.fontFamily}', 'Segoe UI', system-ui, sans-serif` : `'Segoe UI', system-ui, sans-serif`;
+  ctx.font = `${style === "tiktok" || style === "pop" ? "900" : "700"} ${fontSize}px ${subFontFam}`;
   ctx.textAlign = "left";
 
   // Wrap into up to 2 balanced lines
@@ -710,22 +803,27 @@ export function compositeTimelineFrame(canvas, {
       const el = mediaElementsMap.get(clip.mediaId);
       if (el && (el.readyState === undefined || el.readyState >= 2)) {
         const mot = computeMotionPreset(clip, localSec);
-        const sc = kf.scale * scale * mot.scale;
+        const anim = computeInOutComboAnim(clip, localSec);
+        ctx.globalAlpha = Math.max(0, Math.min(1, alpha * anim.alpha));
+        const sc = kf.scale * scale * mot.scale * anim.scale;
         const boxW = width * sc;
         const boxH = height * sc;
-        const cx = kf.x * width + offsetX + mot.dx;
-        const cy = kf.y * height + offsetY + mot.dy;
+        const cx = kf.x * width + offsetX + mot.dx + anim.dx;
+        const cy = kf.y * height + offsetY + mot.dy + anim.dy;
         const bx = cx - boxW / 2;
         const by = cy - boxH / 2;
 
         ctx.save();
         ctx.translate(cx, cy);
-        const totalRot = (kf.rotation || 0) + rotAdd;
+        const totalRot = (kf.rotation || 0) + rotAdd + anim.rot;
         if (totalRot) ctx.rotate((totalRot * Math.PI) / 180);
         if (clip.flipH || clip.flipV) ctx.scale(clip.flipH ? -1 : 1, clip.flipV ? -1 : 1);
         ctx.translate(-cx, -cy);
         applyMaskClip(ctx, clip.mask || "none", bx, by, boxW, boxH, clip.borderRadius || 0);
         let drawSrc = el;
+        if (hasActiveProColor(clip)) {
+          drawSrc = applyProColorPipeline(drawSrc, clip);
+        }
         if (clip.customLut?.data) {
           drawSrc = applyCubeLutToCanvas(drawSrc, clip.customLut, clip.customLutIntensity ?? 0.85);
         }
@@ -773,22 +871,26 @@ export function compositeTimelineFrame(canvas, {
       });
       if (keyed) src = keyed;
     }
+    if (hasActiveProColor(clip)) {
+      src = applyProColorPipeline(src, clip);
+    }
     if (clip.customLut?.data) {
       src = applyCubeLutToCanvas(src, clip.customLut, clip.customLutIntensity ?? 0.85);
     }
 
+    const anim = computeInOutComboAnim(clip, localSec);
     const mw = src.videoWidth || src.naturalWidth || src.width || 640;
     const mh = src.videoHeight || src.naturalHeight || src.height || 640;
     const ratio = mw / Math.max(1, mh);
-    const targetH = height * 0.46 * kf.scale * scale;
+    const targetH = height * 0.46 * kf.scale * scale * anim.scale;
     const targetW = targetH * ratio;
-    const cx = kf.x * width;
-    const cy = kf.y * height;
+    const cx = kf.x * width + anim.dx;
+    const cy = kf.y * height + anim.dy;
     const bx = cx - targetW / 2;
     const by = cy - targetH / 2;
 
     ctx.save();
-    ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+    ctx.globalAlpha = Math.max(0, Math.min(1, alpha * anim.alpha));
     ctx.globalCompositeOperation = clip.blendMode || "source-over";
     ctx.filter = buildFilterString(clip.color);
     applyMaskClip(ctx, clip.mask || "none", bx, by, targetW, targetH, clip.borderRadius || 0);

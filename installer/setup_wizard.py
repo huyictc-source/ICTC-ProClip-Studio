@@ -12,7 +12,7 @@ from tkinter import filedialog, messagebox, ttk
 import zipfile
 
 APP_NAME = "ICTC Film"
-APP_VERSION = "2.6.0"
+APP_VERSION = "3.0.0"
 
 
 def _payload_path() -> Path:

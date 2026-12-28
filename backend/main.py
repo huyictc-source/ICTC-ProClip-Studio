@@ -26,19 +26,38 @@ from pydantic import BaseModel, Field
 from ffmpeg_engine import (
     FFMPEG_BIN,
     burn_subtitles_to_video,
+    cleanup_old_cache,
     create_preview_proxy,
     denoise_audio_track,
     detect_audio_beats,
     detect_speech_segments,
     extract_waveform_peaks,
+    list_windows_system_fonts,
     lossless_cut,
     probe_media,
+    reverse_video_clip,
     separate_audio_stem,
     transcode_to_mp4,
+    trim_and_clean_voice_sample,
 )
 from license_engine import activate_license, deactivate_license, get_license_status
 from render_engine import render_timeline_fast
 from updater_engine import apply_git_update, check_for_updates, read_version_info
+from voice_studio_engine import (
+    DEFAULT_PRONUNCIATION_DICT,
+    VOICE_CATALOG,
+    _clones_dir,
+    delete_cloned_voice_entry,
+    dub_srt_cues,
+    extract_text_from_document,
+    list_cloned_voices,
+    list_offline_tts_models,
+    load_pronunciation_dict,
+    save_cloned_voice_entry,
+    save_pronunciation_dict,
+    synthesize_conversation,
+    synthesize_pro_voice,
+)
 from whisper_engine import SUPPORTED_MODELS, build_ass_subtitles, transcribe_media_file
 
 logger = logging.getLogger("ictc_film")
@@ -860,6 +879,184 @@ async def export_burn_subtitles(req: BurnSubtitlesRequest):
                     p.unlink()
             except OSError:
                 pass
+
+
+# ==================== VOICE STUDIO PRO (CIT VOICE STUDIO) + CATCUT PRO UTILITIES ====================
+
+class ProVoiceRequest(BaseModel):
+    text: str = Field(..., min_length=1, max_length=12000)
+    voice: str = Field(default="vi-VN-NamMinhNeural")
+    rate: str = Field(default="+0%")
+    use_dict: bool = Field(default=True)
+
+
+class ConversationRequest(BaseModel):
+    turns: List[Dict[str, Any]] = Field(..., min_length=1)
+    gap_sec: float = Field(default=0.35)
+    use_dict: bool = Field(default=True)
+
+
+class SrtDubbingRequest(BaseModel):
+    cues: List[Dict[str, Any]] = Field(..., min_length=1)
+    voice: str = Field(default="vi-VN-NamMinhNeural")
+    use_secondary: bool = Field(default=False)
+    use_dict: bool = Field(default=True)
+
+
+class PronunciationDictPayload(BaseModel):
+    entries: List[Dict[str, str]] = Field(default_factory=list)
+
+
+@app.get("/api/voice/catalog")
+async def get_voice_catalog():
+    return {
+        "ok": True,
+        "voices": VOICE_CATALOG,
+        "clones": list_cloned_voices(),
+        "models": list_offline_tts_models(),
+    }
+
+
+@app.get("/api/voice/dictionary")
+async def get_pronunciation_dict():
+    return {"ok": True, "entries": load_pronunciation_dict()}
+
+
+@app.post("/api/voice/dictionary")
+async def update_pronunciation_dict(req: PronunciationDictPayload):
+    return {"ok": True, "entries": save_pronunciation_dict(req.entries)}
+
+
+@app.post("/api/voice/dictionary/reset")
+async def reset_pronunciation_dict():
+    return {"ok": True, "entries": save_pronunciation_dict(DEFAULT_PRONUNCIATION_DICT)}
+
+
+@app.post("/api/voice/synthesize-pro")
+async def voice_synthesize_pro(req: ProVoiceRequest):
+    try:
+        return await synthesize_pro_voice(
+            text=req.text,
+            voice=req.voice,
+            rate=req.rate,
+            use_dict=req.use_dict,
+            out_dir=WORKSPACE_MEDIA_DIR,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/voice/conversation")
+async def voice_conversation(req: ConversationRequest):
+    try:
+        return await synthesize_conversation(
+            turns=req.turns,
+            gap_sec=req.gap_sec,
+            use_dict=req.use_dict,
+            out_dir=WORKSPACE_MEDIA_DIR,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/voice/dub-srt")
+async def voice_dub_srt(req: SrtDubbingRequest):
+    try:
+        return await dub_srt_cues(
+            cues=req.cues,
+            voice=req.voice,
+            use_secondary=req.use_secondary,
+            use_dict=req.use_dict,
+            out_dir=WORKSPACE_MEDIA_DIR,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.post("/api/voice/extract-text")
+async def voice_extract_text(file: UploadFile = File(...)):
+    raw = await file.read()
+    try:
+        res = await asyncio.to_thread(extract_text_from_document, raw, file.filename or "script.txt")
+        return {"ok": True, "filename": file.filename, **res}
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/voice/clones")
+async def create_cloned_voice(
+    file: UploadFile = File(...),
+    name: str = Form(default="Giọng MC Riêng"),
+    start_sec: float = Form(default=0.0),
+    end_sec: float = Form(default=10.0),
+    fallback_voice: str = Form(default="vi-VN-NamMinhNeural"),
+):
+    """Trim 3-15s voice sample, apply FFT noise cleanup, auto-transcribe, and register cloned voice profile."""
+    ext = os.path.splitext(file.filename or "sample.webm")[1] or ".webm"
+    uid = uuid.uuid4().hex[:8]
+    raw_tmp = WORKSPACE_MEDIA_DIR / f"_rawclone_{uid}{ext}"
+    clean_name = f"clone_{uid}.wav"
+    clean_path = _clones_dir() / clean_name
+    try:
+        raw_tmp.write_bytes(await file.read())
+        await asyncio.to_thread(trim_and_clean_voice_sample, str(raw_tmp), start_sec, end_sec, str(clean_path))
+        meta = await asyncio.to_thread(probe_media, str(clean_path))
+        transcript = ""
+        try:
+            tr = await asyncio.to_thread(transcribe_media_file, str(clean_path), language="vi", model_size="tiny", use_batched=False)
+            transcript = " ".join(c.get("text", "") for c in tr.get("cues", [])).strip()
+        except Exception:
+            transcript = ""
+        entry = {
+            "id": f"clone-{uid}",
+            "name": name.strip() or f"Giọng mẫu {uid}",
+            "file": clean_name,
+            "duration_sec": meta.get("duration", 0),
+            "transcript": transcript,
+            "fallback_voice": fallback_voice,
+        }
+        all_clones = save_cloned_voice_entry(entry)
+        return {"ok": True, "clone": entry, "clones": all_clones}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    finally:
+        if raw_tmp.exists():
+            try:
+                raw_tmp.unlink()
+            except OSError:
+                pass
+
+
+@app.delete("/api/voice/clones/{clone_id}")
+async def remove_cloned_voice(clone_id: str):
+    return {"ok": True, "clones": delete_cloned_voice_entry(clone_id)}
+
+
+@app.post("/api/media/reverse/{media_id}")
+async def reverse_media_endpoint(media_id: str):
+    """Reverse video + audio playback via FFmpeg."""
+    safe = os.path.basename(media_id)
+    src = WORKSPACE_MEDIA_DIR / safe
+    if not src.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file media trên server.")
+    out_id = f"rev_{uuid.uuid4().hex[:8]}.mp4"
+    out_path = WORKSPACE_MEDIA_DIR / out_id
+    try:
+        await asyncio.to_thread(reverse_video_clip, str(src), str(out_path))
+        meta = await asyncio.to_thread(probe_media, str(out_path))
+        return {"ok": True, "media_id": out_id, "url": f"/api/media/file/{out_id}", **meta}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/system/fonts")
+async def get_system_fonts():
+    return {"ok": True, "fonts": await asyncio.to_thread(list_windows_system_fonts)}
+
+
+@app.post("/api/system/cache-cleanup")
+async def run_cache_cleanup(max_age_days: int = 1):
+    return await asyncio.to_thread(cleanup_old_cache, WORKSPACE_MEDIA_DIR, max_age_days)
 
 
 # Serve compiled React frontend when running as PC Desktop App (single-port mode on http://127.0.0.1:8001)

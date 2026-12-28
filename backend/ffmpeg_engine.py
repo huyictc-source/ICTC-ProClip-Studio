@@ -469,3 +469,111 @@ def detect_audio_beats(input_path: str, sensitivity: float = 1.45, min_gap_sec: 
             bpm = int(round(60.0 / avg_gap))
 
     return {"ok": True, "beats": beats[:200], "count": len(beats[:200]), "bpm": bpm}
+
+
+def reverse_video_clip(input_path: str, output_path: str) -> Dict[str, Any]:
+    """Reverse both video & audio tracks of a clip (CatCut / Filmora Reverse Clip)."""
+    meta = probe_media(input_path)
+    has_audio = bool(meta.get("has_audio"))
+    cmd = [FFMPEG_BIN, "-y", "-i", input_path, "-vf", "reverse"]
+    if has_audio:
+        cmd += ["-af", "areverse", "-c:a", "aac", "-b:a", "192k"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output_path]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=240)
+    if proc.returncode != 0 or not os.path.exists(output_path):
+        err = proc.stderr.decode("utf-8", errors="ignore")[-260:]
+        raise RuntimeError(f"FFmpeg Phát ngược (Reverse) thất bại: {err}")
+    return {"ok": True, "size_bytes": os.path.getsize(output_path)}
+
+
+def trim_and_clean_voice_sample(input_path: str, start_sec: float, end_sec: float, output_path: str) -> str:
+    """ReferenceTrimmer: trim a 3-15s voice cloning sample with FFT noise cleanup & loudness normalization."""
+    s = max(0.0, float(start_sec))
+    e = max(s + 2.0, min(s + 15.0, float(end_sec)))
+    cmd = [
+        FFMPEG_BIN,
+        "-y",
+        "-ss",
+        f"{s:.2f}",
+        "-to",
+        f"{e:.2f}",
+        "-i",
+        input_path,
+        "-vn",
+        "-af",
+        "highpass=f=80,lowpass=f=11000,afftdn=nf=-24,loudnorm=I=-16:TP=-1.5:LRA=11",
+        "-ar",
+        "24000",
+        "-ac",
+        "1",
+        "-c:a",
+        "pcm_s16le",
+        output_path,
+    ]
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    if proc.returncode != 0 or not os.path.exists(output_path):
+        err = proc.stderr.decode("utf-8", errors="ignore")[-240:]
+        raise RuntimeError(f"Cắt & lọc mẫu giọng thất bại: {err}")
+    return output_path
+
+
+def list_windows_system_fonts() -> list[str]:
+    """Scan Windows System & User Font directories live (no restart needed when new fonts are installed)."""
+    import re
+
+    font_dirs = [
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "Windows" / "Fonts",
+    ]
+    builtin = [
+        "Segoe UI",
+        "Arial",
+        "Roboto",
+        "Tahoma",
+        "Verdana",
+        "Times New Roman",
+        "Georgia",
+        "Impact",
+        "Trebuchet MS",
+        "Calibri",
+        "Cambria",
+        "Consolas",
+    ]
+    found = set(builtin)
+    for d in font_dirs:
+        if not d.exists():
+            continue
+        try:
+            for fp in d.iterdir():
+                if fp.suffix.lower() in (".ttf", ".otf"):
+                    stem = re.sub(r"[-_](Bold|Italic|Regular|Light|Medium|SemiBold|Black|Thin|bd|bi|i|z)$", "", fp.stem, flags=re.IGNORECASE)
+                    stem = re.sub(r"([a-z])([A-Z])", r"\1 \2", stem).replace("_", " ").replace("-", " ").strip()
+                    if 2 <= len(stem) <= 32 and stem[0].isalpha():
+                        found.add(stem)
+        except OSError:
+            pass
+    return sorted(found)[:140]
+
+
+def cleanup_old_cache(cache_dir: Path, max_age_days: int = 3) -> Dict[str, Any]:
+    """Smart Automatic Cache Cleanup: remove stale temporary renders/proxies older than max_age_days."""
+    import time
+
+    cutoff = time.time() - max(0, int(max_age_days)) * 86400
+    removed = 0
+    freed_bytes = 0
+    if cache_dir.exists():
+        for p in cache_dir.iterdir():
+            if not p.is_file():
+                continue
+            try:
+                st = p.stat()
+                if max_age_days == 0 or st.st_mtime < cutoff:
+                    freed_bytes += st.st_size
+                    p.unlink()
+                    removed += 1
+            except OSError:
+                pass
+    return {"ok": True, "removed_files": removed, "freed_mb": round(freed_bytes / (1024 * 1024), 2)}

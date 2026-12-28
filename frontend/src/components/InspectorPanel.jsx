@@ -1,19 +1,29 @@
 import React, { useState } from "react";
 import { Gauge, Palette, Sliders, Sparkles, Upload, Video, Volume2 } from "lucide-react";
 import { COLOR_PRESETS } from "../data/introTemplates";
-import { FILMORA_TRANSITIONS, KEYFRAME_EASING_CURVES, SPEED_RAMP_PRESETS } from "../engine/timelineCompositor";
+import {
+  ANIMATIONS_COMBO,
+  ANIMATIONS_IN,
+  ANIMATIONS_OUT,
+  FILMORA_TRANSITIONS,
+  KEYFRAME_EASING_CURVES,
+  SPEED_RAMP_PRESETS,
+} from "../engine/timelineCompositor";
 import { parseCubeLut } from "../engine/aiPortraitCutout";
+import ColorGradingPanel from "./ColorGradingPanel";
 import VideoScopesPanel from "./VideoScopesPanel";
 
-// Authentic Filmora 14 + FilmCraft 4-Tab Right Inspector: Video | Âm thanh | Màu sắc | Tốc độ
+// Authentic Filmora 14 + FilmCraft + CatCut Pro 4-Tab Right Inspector: Video | Âm thanh | Màu sắc | Tốc độ
 export default function InspectorPanel({
   clip,
   playheadSec = 0,
   sourceCanvasRef,
+  systemFonts = [],
   onUpdate,
   onDenoiseClip,
   onSeparateStem,
   onDetectBeats,
+  onReverseClip,
   isDenoising = false,
 }) {
   const [tab, setTab] = useState("video"); // "video" | "audio" | "color" | "speed"
@@ -100,6 +110,21 @@ export default function InspectorPanel({
                     className="w-full rounded bg-[#121418] border border-[#2d323c] px-2 py-1.5 text-white focus:border-[#00d2b8] outline-none"
                   />
                 </label>
+                {clip.track === "text" && systemFonts.length > 0 && (
+                  <label className="block space-y-1 text-slate-400">
+                    <span>Phông chữ Windows ({systemFonts.length} font trên máy)</span>
+                    <select
+                      value={clip.fontFamily || "Segoe UI"}
+                      onChange={(e) => onUpdate(clip.id, { fontFamily: e.target.value })}
+                      className="w-full rounded bg-[#121418] border border-[#2d323c] px-2 py-1 text-white"
+                      style={{ fontFamily: clip.fontFamily || "Segoe UI" }}
+                    >
+                      {systemFonts.map((f) => (
+                        <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
             )}
 
@@ -251,6 +276,59 @@ export default function InspectorPanel({
                   </select>
                 </label>
               )}
+
+              {/* Real-Time Skin Smoothing (Retouch) */}
+              {(clip.kind === "video" || clip.kind === "image") && (
+                <label className="block space-y-1 text-slate-400 pt-1">
+                  <div className="flex justify-between">
+                    <span>✨ Làm mịn da (Skin Smoothing)</span>
+                    <span className="text-[#00d2b8] font-bold tabular-nums">{clip.skinSmooth || 0}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="5"
+                    value={clip.skinSmooth || 0}
+                    onChange={(e) => onUpdate(clip.id, { skinSmooth: parseInt(e.target.value, 10) })}
+                    className="w-full accent-[#00d2b8] h-1"
+                  />
+                </label>
+              )}
+
+              {/* In / Out / Combo Animations (30+ CatCut/CapCut Pro Animations) */}
+              <div className="grid grid-cols-3 gap-1 text-[10px] text-slate-400 pt-1">
+                <label className="space-y-0.5">
+                  <span>Vào (In)</span>
+                  <select
+                    value={clip.animIn || "none"}
+                    onChange={(e) => onUpdate(clip.id, { animIn: e.target.value })}
+                    className="w-full rounded bg-[#121418] border border-[#2d323c] px-1 py-1 text-white text-[10px]"
+                  >
+                    {ANIMATIONS_IN.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                </label>
+                <label className="space-y-0.5">
+                  <span>Ra (Out)</span>
+                  <select
+                    value={clip.animOut || "none"}
+                    onChange={(e) => onUpdate(clip.id, { animOut: e.target.value })}
+                    className="w-full rounded bg-[#121418] border border-[#2d323c] px-1 py-1 text-white text-[10px]"
+                  >
+                    {ANIMATIONS_OUT.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                </label>
+                <label className="space-y-0.5">
+                  <span>Combo</span>
+                  <select
+                    value={clip.animCombo || "none"}
+                    onChange={(e) => onUpdate(clip.id, { animCombo: e.target.value })}
+                    className="w-full rounded bg-[#121418] border border-[#2d323c] px-1 py-1 text-white text-[10px]"
+                  >
+                    {ANIMATIONS_COMBO.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+                  </select>
+                </label>
+              </div>
             </div>
 
             {/* Privacy Blur / Mosaic Settings */}
@@ -577,6 +655,7 @@ export default function InspectorPanel({
         {tab === "color" && (
           <div className="space-y-2.5 text-slate-400">
             <VideoScopesPanel sourceCanvasRef={sourceCanvasRef} />
+            <ColorGradingPanel clip={clip} onUpdate={onUpdate} />
             <span className="text-[10px] font-bold uppercase text-[#00d2b8] block pt-1">Bộ lọc LUT (18) &amp; Chỉnh màu</span>
             <div className="grid grid-cols-2 gap-1.5">
               {COLOR_PRESETS.map((p) => (
@@ -684,6 +763,16 @@ export default function InspectorPanel({
               />
             </label>
             <div className="space-y-1.5 pt-2 border-t border-[#272b33]">
+              {clip.serverMediaId && clip.kind === "video" && (
+                <button
+                  type="button"
+                  disabled={isDenoising}
+                  onClick={() => onReverseClip?.(clip)}
+                  className="w-full py-1.5 rounded-lg bg-amber-500/15 border border-amber-400/45 text-amber-200 hover:bg-amber-500/25 font-bold text-xs mb-2 disabled:opacity-50"
+                >
+                  ⏪ Phát ngược Clip (Reverse Video + Audio)
+                </button>
+              )}
               <span className="text-[10px] font-bold text-slate-300">Speed Ramping Presets (Filmora 14)</span>
               {SPEED_RAMP_PRESETS.map((r) => {
                 const act = (clip.speedRamp || "normal") === r.id;

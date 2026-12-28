@@ -52,6 +52,7 @@ import IntroLibraryPanel from "./components/IntroLibraryPanel";
 import MultiTrackTimeline from "./components/MultiTrackTimeline";
 import InspectorPanel from "./components/InspectorPanel";
 import SubtitleEditorPanel from "./components/SubtitleEditorPanel";
+import VoiceStudioPanel from "./components/VoiceStudioPanel";
 import LicenseUpdateModal from "./components/LicenseUpdateModal";
 import TopStatusBar from "./components/TopStatusBar";
 
@@ -85,7 +86,7 @@ const INITIAL_CLIPS = [
 
 export default function App() {
   // App Metadata, License & Auto-Update state
-  const [appInfo, setAppInfo] = useState({ app_name: "ICTC Film", version: "2.6.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
+  const [appInfo, setAppInfo] = useState({ app_name: "ICTC Film", version: "3.0.0", github_repo: "huyictc-source/ICTC-ProClip-Studio" });
   const [license, setLicense] = useState({ status: "trial", trial_days_left: 7, machine_id: "ICTC-LOADING", can_export_hd: true });
   const [updateInfo, setUpdateInfo] = useState(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
@@ -141,6 +142,18 @@ export default function App() {
   const [isTranslatingSubs, setIsTranslatingSubs] = useState(false);
   const [dualLanguageSubs, setDualLanguageSubs] = useState(false);
   const [extraTracks, setExtraTracks] = useState([]);
+  const [systemFonts, setSystemFonts] = useState(["Segoe UI", "Arial", "Roboto", "Tahoma", "Times New Roman", "Impact"]);
+  const [hoverScrub, setHoverScrub] = useState(false);
+  const [timelineTabs, setTimelineTabs] = useState([{ id: "main", name: "Timeline 1: Chính" }]);
+  const [activeTimelineId, setActiveTimelineId] = useState("main");
+  const timelineStoreRef = useRef({});
+  const [layoutSizes, setLayoutSizes] = useState(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("ictc_film_layout") || "null");
+      if (saved?.leftPct && saved?.rightPct && saved?.timelineH) return saved;
+    } catch {}
+    return { leftPct: 26, rightPct: 25, timelineH: 252 };
+  });
   const [whisperConfig, setWhisperConfig] = useState({
     model: "base",
     language: "vi",
@@ -223,8 +236,46 @@ export default function App() {
         if (d?.license) setLicense(d.license);
       })
       .catch(() => {});
+    fetch("/api/system/fonts")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => {
+        if (d?.fonts?.length) setSystemFonts(d.fonts);
+      })
+      .catch(() => {});
     checkUpdates();
   }, [checkUpdates]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("ictc_film_layout", JSON.stringify(layoutSizes));
+    } catch {}
+  }, [layoutSizes]);
+
+  const startResizeLayout = (axis, e) => {
+    e.preventDefault();
+    const sx = e.clientX;
+    const sy = e.clientY;
+    const orig = { ...layoutSizes };
+    const vw = Math.max(800, window.innerWidth);
+    const onMove = (ev) => {
+      if (axis === "left") {
+        const next = Math.max(18, Math.min(38, orig.leftPct + ((ev.clientX - sx) / vw) * 100));
+        setLayoutSizes((p) => ({ ...p, leftPct: Number(next.toFixed(1)) }));
+      } else if (axis === "right") {
+        const next = Math.max(18, Math.min(38, orig.rightPct - ((ev.clientX - sx) / vw) * 100));
+        setLayoutSizes((p) => ({ ...p, rightPct: Number(next.toFixed(1)) }));
+      } else if (axis === "timeline") {
+        const next = Math.max(180, Math.min(420, orig.timelineH - (ev.clientY - sy)));
+        setLayoutSizes((p) => ({ ...p, timelineH: Math.round(next) }));
+      }
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
 
   useEffect(() => {
     if (!statusText) return;
@@ -755,6 +806,10 @@ export default function App() {
       } else if ((e.key === "o" || e.key === "O") && !e.ctrlKey) {
         setOutPoint(Number(playheadRef.current.toFixed(2)));
         setStatusText(`Đặt điểm Out ] tại ${playheadRef.current.toFixed(1)}s`);
+      } else if (e.key === "[") {
+        handleSelectSideClips("left");
+      } else if (e.key === "]") {
+        handleSelectSideClips("right");
       } else if ((e.key === "m" || e.key === "M") && !e.ctrlKey) {
         e.preventDefault();
         handleAddMarker();
@@ -1259,7 +1314,288 @@ export default function App() {
         return c;
       })
     );
-    setStatusText(`📦 Đã gộp ${count} clip thành Compound Group (${groupId})!`);
+      setStatusText(`📦 Đã gộp ${count} clip thành Compound Group (${groupId})!`);
+    };
+
+  // ==================== VOICE STUDIO PRO (CIT VOICE STUDIO) + CATCUT PRO HANDLERS ====================
+  const handleGenerateProVoice = async ({ text, voice, rate, useDict }) => {
+    if (!text?.trim()) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("🎙️ Voice Studio Pro đang tạo giọng đọc (Thẻ nghỉ + Từ điển phát âm)...");
+    try {
+      const res = await fetch("/api/voice/synthesize-pro", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice, rate, use_dict: useDict }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Tạo giọng đọc Pro thất bại.");
+      const id = `vpro-${Date.now()}`;
+      const audioEl = new Audio(data.url);
+      audioEl.preload = "auto";
+      mediaElementsRef.current.set(id, audioEl);
+      const startAt = Number(playheadRef.current.toFixed(2));
+      const clip = {
+        id: `aud-vpro-${Date.now()}`,
+        track: "audio",
+        kind: "audio",
+        mediaId: id,
+        serverMediaId: data.media_id,
+        name: `🎙️ Giọng AI Pro (${data.duration_sec}s)`,
+        start: startAt,
+        duration: data.duration_sec || 4,
+        mediaOffset: 0,
+        volume: 1,
+      };
+      commitClips((prev) => [...prev, clip]);
+      const shiftedWords = (data.words || []).map((w) => ({
+        ...w,
+        start_ms: w.start_ms + startAt * 1000,
+        end_ms: w.end_ms + startAt * 1000,
+      }));
+      const newCues = buildCuesFromWords(shiftedWords, aspectRatio === "9:16" ? 6 : 9);
+      if (newCues.length) setSubtitleCues((prev) => [...prev, ...newCues].sort((a, b) => a.start_ms - b.start_ms));
+      setStatusText(`✅ Đã tạo giọng đọc Pro (${data.duration_sec}s) & ${newCues.length} câu phụ đề khớp từng từ!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  const handleGenerateConversation = async ({ turns, useDict }) => {
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("🎭 Đang tổng hợp Hội thoại Nhiều nhân vật (Podcast)...");
+    try {
+      const res = await fetch("/api/voice/conversation", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ turns, gap_sec: 0.35, use_dict: useDict }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Tạo hội thoại thất bại.");
+      const id = `pod-${Date.now()}`;
+      const audioEl = new Audio(data.url);
+      audioEl.preload = "auto";
+      mediaElementsRef.current.set(id, audioEl);
+      const startAt = Number(playheadRef.current.toFixed(2));
+      commitClips((prev) => [
+        ...prev,
+        {
+          id: `aud-pod-${Date.now()}`,
+          track: "audio",
+          kind: "audio",
+          mediaId: id,
+          serverMediaId: data.media_id,
+          name: `🎭 Podcast Hội thoại (${data.duration_sec}s)`,
+          start: startAt,
+          duration: data.duration_sec || 5,
+          mediaOffset: 0,
+          volume: 1,
+        },
+      ]);
+      const shiftedCues = (data.cues || []).map((c) => ({
+        ...c,
+        start_ms: c.start_ms + startAt * 1000,
+        end_ms: c.end_ms + startAt * 1000,
+        words: (c.words || []).map((w) => ({ ...w, start_ms: w.start_ms + startAt * 1000, end_ms: w.end_ms + startAt * 1000 })),
+      }));
+      setSubtitleCues((prev) => [...prev, ...shiftedCues].sort((a, b) => a.start_ms - b.start_ms));
+      setStatusText(`✅ Đã tạo Hội thoại (${data.duration_sec}s) kèm ${shiftedCues.length} câu phụ đề phân vai!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  const handleDubFromSrt = async ({ cues, voice, useSecondary, muteOriginal, useDict }) => {
+    if (!cues?.length) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText(`🎬 AI đang lồng tiếng ${cues.length} câu phụ đề khớp mốc thời gian (atempo)...`);
+    try {
+      const res = await fetch("/api/voice/dub-srt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cues, voice, use_secondary: useSecondary, use_dict: useDict }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Lồng tiếng SRT thất bại.");
+      const id = `dub-${Date.now()}`;
+      const audioEl = new Audio(data.url);
+      audioEl.preload = "auto";
+      mediaElementsRef.current.set(id, audioEl);
+      commitClips((prev) => [
+        ...(muteOriginal ? prev.map((c) => (c.track === "video" ? { ...c, volume: 0 } : c)) : prev),
+        {
+          id: `aud-dub-${Date.now()}`,
+          track: "audio",
+          kind: "audio",
+          mediaId: id,
+          serverMediaId: data.media_id,
+          name: `🎬 Lồng tiếng AI (${data.dubbed_cues} câu)`,
+          start: 0,
+          duration: data.duration_sec || totalDurationRef.current,
+          mediaOffset: 0,
+          volume: 1,
+        },
+      ]);
+      setStatusText(`✅ Đã lồng tiếng AI khớp thời gian cho ${data.dubbed_cues} câu vào Track 5!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  const handleDirectMicRecorded = async (file) => {
+    await handleUploadMedia({ target: { files: [file], value: "" } });
+    setStatusText("🎤 Đã lưu bản thu âm trực tiếp từ Micro xuống Track 5!");
+  };
+
+  const handleAutoBuildVideoFromScript = async ({ text, voice, rate, useDict }) => {
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("⚡ Đang tự động dựng chuỗi cảnh Video từ Kịch bản + Kho ảnh...");
+    try {
+      const res = await fetch("/api/voice/synthesize-pro", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, voice, rate, use_dict: useDict }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Không tạo được giọng đọc.");
+      const audioId = `auto-aud-${Date.now()}`;
+      const audioEl = new Audio(data.url);
+      audioEl.preload = "auto";
+      mediaElementsRef.current.set(audioId, audioEl);
+
+      const dur = Math.max(3, data.duration_sec || 6);
+      const imgs = mediaBin.filter((m) => m.kind === "image");
+      const newVideoClips = [];
+      if (imgs.length > 0) {
+        const perImg = Number((dur / imgs.length).toFixed(2));
+        imgs.forEach((img, i) => {
+          newVideoClips.push({
+            id: `auto-img-${Date.now()}-${i}`,
+            track: "video",
+            kind: "image",
+            mediaId: img.id,
+            serverMediaId: img.serverMediaId,
+            name: `Cảnh ${i + 1}: ${img.name}`,
+            start: Number((i * perImg).toFixed(2)),
+            duration: perImg,
+            scale: 1,
+            opacity: 1,
+            x: 0.5,
+            y: 0.5,
+            fit: "cover",
+            motion: i % 2 === 0 ? "ken-burns-in" : "ken-burns-out",
+            transition: i % 2 === 0 ? "fade" : "zoom",
+          });
+        });
+      }
+      const voiceClip = {
+        id: `aud-auto-${Date.now()}`,
+        track: "audio",
+        kind: "audio",
+        mediaId: audioId,
+        serverMediaId: data.media_id,
+        name: `🎙️ Giọng đọc Tự động (${dur}s)`,
+        start: 0,
+        duration: dur,
+        mediaOffset: 0,
+        volume: 1,
+      };
+      commitClips((prev) => [...(newVideoClips.length ? newVideoClips : prev), voiceClip]);
+      const cues = buildCuesFromWords(data.words || [], aspectRatio === "9:16" ? 5 : 8);
+      setSubtitleCues(cues);
+      handleSeek(0);
+      setStatusText(`✅ Đã tự động dựng ${newVideoClips.length || 1} cảnh + Giọng đọc (${dur}s) + ${cues.length} câu phụ đề!`);
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  const handleReverseClip = async (clip) => {
+    if (!clip?.serverMediaId) return;
+    setErrorMsg("");
+    setIsBusyAI(true);
+    setStatusText("⏪ FFmpeg đang tạo bản Phát ngược (Reverse)...");
+    try {
+      const res = await fetch(`/api/media/reverse/${encodeURIComponent(clip.serverMediaId)}`, { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Phát ngược thất bại.");
+      const id = `rev-${Date.now()}`;
+      const vid = document.createElement("video");
+      vid.src = data.url;
+      vid.preload = "auto";
+      vid.playsInline = true;
+      vid.crossOrigin = "anonymous";
+      mediaElementsRef.current.set(id, vid);
+      handleUpdateClip(clip.id, {
+        mediaId: id,
+        serverMediaId: data.media_id,
+        name: `⏪ ${clip.name}`,
+      });
+      setStatusText("✅ Đã đảo ngược video + âm thanh thành công!");
+    } catch (e) {
+      setErrorMsg(e.message);
+    } finally {
+      setIsBusyAI(false);
+    }
+  };
+
+  const handleDuplicateClipTo = (clip, newStart) => {
+    const dup = { ...clip, id: `${clip.kind}-dup-${Date.now()}`, start: newStart, name: `${clip.name} (Copy)` };
+    commitClips((prev) => [...prev, dup]);
+    setSelectedClipId(dup.id);
+    setStatusText(`📋 Ctrl+Kéo: đã nhân bản "${clip.name}" tới ${newStart.toFixed(1)}s!`);
+  };
+
+  const handleSelectSideClips = (side) => {
+    const t = playheadRef.current;
+    const found = clips.find((c) => (side === "left" ? c.start + c.duration <= t + 0.1 : c.start >= t - 0.1));
+    if (found) {
+      setSelectedClipId(found.id);
+      setStatusText(`Đã chọn clip phía ${side === "left" ? "trái" : "phải"} Playhead: ${found.name}`);
+    }
+  };
+
+  const handleSwitchTimeline = (targetId) => {
+    if (targetId === activeTimelineId) return;
+    timelineStoreRef.current[activeTimelineId] = { clips, subtitleCues };
+    const loaded = timelineStoreRef.current[targetId] || { clips: [], subtitleCues: [] };
+    setClips(loaded.clips);
+    setSubtitleCues(loaded.subtitleCues);
+    setActiveTimelineId(targetId);
+    setSelectedClipId(loaded.clips[0]?.id || null);
+    handleSeek(0);
+  };
+
+  const handleAddTimelineTab = () => {
+    const nextIdx = timelineTabs.length + 1;
+    const id = `tl-${Date.now()}`;
+    setTimelineTabs((prev) => [...prev, { id, name: `Timeline ${nextIdx}` }]);
+    timelineStoreRef.current[activeTimelineId] = { clips, subtitleCues };
+    timelineStoreRef.current[id] = { clips: [], subtitleCues: [] };
+    setClips([]);
+    setSubtitleCues([]);
+    setActiveTimelineId(id);
+    setSelectedClipId(null);
+    setStatusText(`✅ Đã tạo Tab Timeline ${nextIdx} mới trong cùng dự án.`);
+  };
+
+  const handleCacheCleanup = async () => {
+    try {
+      const r = await fetch("/api/system/cache-cleanup?max_age_days=1", { method: "POST" }).then((x) => x.json());
+      setStatusText(`🧹 Đã dọn ${r.removed_files || 0} file đệm cũ (giải phóng ${r.freed_mb || 0} MB)!`);
+    } catch {}
   };
 
   // Offline Fast FFmpeg Multi-Track Render (720p / 1080p / 4K — 3-10x faster than realtime!)
@@ -1840,6 +2176,25 @@ export default function App() {
             <FolderInput className="w-3.5 h-3.5" />
             <input type="file" accept=".ictcproj,.json" onChange={handleLoadProject} className="hidden" />
           </label>
+          <button
+            type="button"
+            onClick={() => {
+              setLayoutSizes({ leftPct: 26, rightPct: 25, timelineH: 252 });
+              setStatusText("Đã đặt lại bố cục 4 khung mặc định.");
+            }}
+            title="Đặt lại bố cục kéo thả về mặc định"
+            className="px-2 py-1 rounded-lg glass-bar text-[10px] text-slate-300 hover:text-cyan-300"
+          >
+            Bố cục
+          </button>
+          <button
+            type="button"
+            onClick={handleCacheCleanup}
+            title="Dọn bộ nhớ đệm tạm (Smart Cache Cleanup)"
+            className="px-2 py-1 rounded-lg glass-bar text-[10px] text-slate-300 hover:text-amber-300"
+          >
+            🧹 Cache
+          </button>
         </div>
 
         {/* Right: License/Update + Export MP4 + Status */}
@@ -1888,10 +2243,13 @@ export default function App() {
         </div>
       </header>
 
-      {/* MIDDLE 3-ZONE WORKSPACE */}
-      <div className="flex-1 grid grid-cols-12 min-h-0">
+      {/* MIDDLE 3-ZONE DRAG-RESIZABLE WORKSPACE */}
+      <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* LEFT PANEL: Filmora 14 6-Category Resource Library */}
-        <aside className="col-span-3 border-r border-[#272b33] bg-[#181b20] flex flex-col min-h-0">
+        <aside
+          style={{ width: `${layoutSizes.leftPct}%` }}
+          className="shrink-0 border-r border-[#272b33] bg-[#181b20] flex flex-col min-h-0"
+        >
           <div className="grid grid-cols-6 border-b border-[#272b33] bg-[#14171c] text-[9px] font-bold">
             {[
               { id: "intro", label: "Intro", icon: Sparkles },
@@ -2026,46 +2384,22 @@ export default function App() {
 
             {leftTab === "audio" && (
               <div className="space-y-3">
-                {/* Edge-TTS AI Voiceover */}
-                <div className="rounded-xl bg-[#121418] border border-[#2d323c] p-2.5 space-y-2 text-[11px]">
-                  <span className="font-bold text-[#00d2b8] flex items-center gap-1.5">
-                    <Mic className="w-3.5 h-3.5" /> Lồng tiếng AI Edge-TTS + Phụ đề tự khớp
-                  </span>
-                  <textarea
-                    rows={3}
-                    value={ttsScript}
-                    onChange={(e) => setTtsScript(e.target.value)}
-                    className="w-full rounded-lg bg-[#181b20] border border-[#2d323c] p-2 text-xs text-white focus:border-[#00d2b8] outline-none"
-                  />
-                  <div className="grid grid-cols-2 gap-1.5">
-                    <select
-                      value={ttsVoice}
-                      onChange={(e) => setTtsVoice(e.target.value)}
-                      className="rounded bg-[#181b20] border border-[#2d323c] px-2 py-1 text-xs text-white"
-                    >
-                      <option value="vi-VN-NamMinhNeural">Nam Minh (Nam)</option>
-                      <option value="vi-VN-HoaiMyNeural">Hoài My (Nữ)</option>
-                    </select>
-                    <select
-                      value={ttsRate}
-                      onChange={(e) => setTtsRate(e.target.value)}
-                      className="rounded bg-[#181b20] border border-[#2d323c] px-2 py-1 text-xs text-white"
-                    >
-                      <option value="-10%">Chậm (-10%)</option>
-                      <option value="+0%">Chuẩn (0%)</option>
-                      <option value="+10%">Nhanh (+10%)</option>
-                    </select>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={isBusyAI}
-                    onClick={handleGenerateTTS}
-                    className="w-full py-1.5 rounded-lg f14-teal-btn font-black text-xs flex items-center justify-center gap-1.5 disabled:opacity-50"
-                  >
-                    {isBusyAI ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mic className="w-3.5 h-3.5" />}
-                    Tạo giọng đọc &amp; Phụ đề vào Timeline
-                  </button>
-                </div>
+                <VoiceStudioPanel
+                  ttsScript={ttsScript}
+                  onScriptChange={setTtsScript}
+                  ttsVoice={ttsVoice}
+                  onVoiceChange={setTtsVoice}
+                  ttsRate={ttsRate}
+                  onRateChange={setTtsRate}
+                  subtitleCues={subtitleCues}
+                  mediaBin={mediaBin}
+                  isBusy={isBusyAI}
+                  onGenerateProVoice={handleGenerateProVoice}
+                  onGenerateConversation={handleGenerateConversation}
+                  onDubFromSrt={handleDubFromSrt}
+                  onDirectMicRecorded={handleDirectMicRecorded}
+                  onAutoBuildVideoFromScript={handleAutoBuildVideoFromScript}
+                />
 
                 {/* Built-in Royalty-Free SFX & BGM Library */}
                 <div className="space-y-1.5">
@@ -2334,8 +2668,15 @@ export default function App() {
           </div>
         </aside>
 
+        {/* Resizable Divider: Left <-> Center */}
+        <div
+          onPointerDown={(e) => startResizeLayout("left", e)}
+          title="Kéo để chỉnh độ rộng Thư viện"
+          className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[#00d2b8]/60 transition"
+        />
+
         {/* CENTER PANEL: Interactive 60fps Canvas Preview */}
-        <main className="col-span-6 bg-[#030712] flex flex-col min-h-0 p-3 gap-2">
+        <main className="flex-1 min-w-0 bg-[#030712] flex flex-col min-h-0 p-3 gap-2">
           <div
             ref={stageRef}
             className="flex-1 min-h-0 rounded-xl border border-cyan-500/20 bg-slate-950/90 flex items-center justify-center p-2 relative overflow-hidden"
@@ -2442,20 +2783,39 @@ export default function App() {
           )}
         </main>
 
-        {/* RIGHT PANEL: Inspector (Color Grading + FilmCraft Scopes, Transitions, Transform, Chroma-Key, Keyframes, Denoise) */}
-        <aside className="col-span-3 border-l border-[#272b33] bg-[#181b20] min-h-0 overflow-hidden">
+        {/* Resizable Divider: Center <-> Right */}
+        <div
+          onPointerDown={(e) => startResizeLayout("right", e)}
+          title="Kéo để chỉnh độ rộng Bảng thuộc tính"
+          className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[#00d2b8]/60 transition"
+        />
+
+        {/* RIGHT PANEL: Inspector (Color Curves/Wheels/HSL + Scopes, Transitions, Skin Smooth, Chroma-Key, Keyframes, Reverse) */}
+        <aside
+          style={{ width: `${layoutSizes.rightPct}%` }}
+          className="shrink-0 border-l border-[#272b33] bg-[#181b20] min-h-0 overflow-hidden"
+        >
           <InspectorPanel
             clip={selectedClip}
             playheadSec={playheadSec}
             sourceCanvasRef={canvasRef}
+            systemFonts={systemFonts}
             onUpdate={handleUpdateClip}
             onDenoiseClip={handleDenoiseClip}
             onSeparateStem={handleSeparateStem}
             onDetectBeats={handleDetectBeats}
+            onReverseClip={handleReverseClip}
             isDenoising={isBusyAI}
           />
         </aside>
       </div>
+
+      {/* Resizable Divider: Top Workspace <-> Timeline */}
+      <div
+        onPointerDown={(e) => startResizeLayout("timeline", e)}
+        title="Kéo để chỉnh chiều cao Timeline"
+        className="h-1 shrink-0 cursor-row-resize bg-transparent hover:bg-[#00d2b8]/60 transition"
+      />
 
       {/* BOTTOM: 5-TRACK PRO NLE TIMELINE */}
       <MultiTrackTimeline
@@ -2502,6 +2862,15 @@ export default function App() {
         extraTracks={extraTracks}
         onAddExtraTrack={handleAddExtraTrack}
         onCompoundSelected={handleCompoundSelected}
+        onDuplicateClipTo={handleDuplicateClipTo}
+        onSelectSideClips={handleSelectSideClips}
+        hoverScrub={hoverScrub}
+        onToggleHoverScrub={() => setHoverScrub((v) => !v)}
+        timelineTabs={timelineTabs}
+        activeTimelineId={activeTimelineId}
+        onSwitchTimeline={handleSwitchTimeline}
+        onAddTimelineTab={handleAddTimelineTab}
+        heightPx={layoutSizes.timelineH}
       />
     </div>
   );

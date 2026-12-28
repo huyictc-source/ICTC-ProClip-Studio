@@ -78,6 +78,15 @@ export default function MultiTrackTimeline({
   extraTracks = [],
   onAddExtraTrack,
   onCompoundSelected,
+  onDuplicateClipTo,
+  onSelectSideClips,
+  hoverScrub = false,
+  onToggleHoverScrub,
+  timelineTabs = [],
+  activeTimelineId = "main",
+  onSwitchTimeline,
+  onAddTimelineTab,
+  heightPx = 240,
 }) {
   const allTracks = [
     ...TRACKS,
@@ -111,9 +120,13 @@ export default function MultiTrackTimeline({
     const origStart = clip.start;
     const origDur = clip.duration;
     const origOffset = clip.mediaOffset || 0;
+    const isCtrlDup = mode === "move" && (e.ctrlKey || e.metaKey);
+    let lastDxSec = 0;
 
     const onMove = (ev) => {
       const dxSec = (ev.clientX - startX) / pxPerSec;
+      lastDxSec = dxSec;
+      if (isCtrlDup) return;
       if (mode === "move") {
         let nextStart = Math.max(0, origStart + dxSec);
         // Filmora/CapCut Magnetic Snap to Playhead or adjacent clip edges within 0.25s
@@ -145,6 +158,9 @@ export default function MultiTrackTimeline({
       }
     };
     const onUp = () => {
+      if (isCtrlDup && Math.abs(lastDxSec) > 0.15) {
+        onDuplicateClipTo?.(clip, Math.max(0, Number((origStart + lastDxSec).toFixed(2))));
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
     };
@@ -158,7 +174,39 @@ export default function MultiTrackTimeline({
   for (let t = 0; t <= durationSpan; t += tickStep) ticks.push(t);
 
   return (
-    <section className="shrink-0 h-[235px] border-t border-cyan-500/20 bg-[#060b19]/95 flex flex-col select-none">
+    <section
+      style={{ height: `${heightPx}px` }}
+      className="shrink-0 border-t border-cyan-500/20 bg-[#060b19]/95 flex flex-col select-none"
+    >
+      {/* Multi-Timeline Tabs Strip */}
+      {timelineTabs.length > 0 && (
+        <div className="h-6 shrink-0 px-3 border-b border-slate-800/80 bg-[#040712] flex items-center gap-1 text-[10px]">
+          {timelineTabs.map((tb) => (
+            <button
+              key={tb.id}
+              type="button"
+              onClick={() => onSwitchTimeline?.(tb.id)}
+              className={`px-2.5 py-0.5 rounded-t font-bold transition ${
+                tb.id === activeTimelineId
+                  ? "bg-[#0d162a] text-[#00d2b8] border-t border-x border-[#00d2b8]/45"
+                  : "text-slate-400 hover:text-white"
+              }`}
+            >
+              {tb.name}
+            </button>
+          ))}
+          <button
+            type="button"
+            onClick={() => onAddTimelineTab?.()}
+            className="px-2 py-0.5 rounded text-slate-400 hover:text-[#00d2b8] font-bold"
+            title="Thêm Tab Timeline mới trong cùng dự án"
+          >
+            + Timeline
+          </button>
+          <span className="ml-auto text-[9.5px] text-slate-500">Mẹo: Giữ Ctrl + Kéo để nhân bản clip tức thì</span>
+        </div>
+      )}
+
       {/* Timeline Toolbar */}
       <div className="h-9 shrink-0 px-3 border-b border-slate-800/90 flex items-center justify-between gap-2 text-[11px]">
         <div className="flex items-center gap-1.5">
@@ -248,6 +296,34 @@ export default function MultiTrackTimeline({
             }`}
           >
             <Magnet className="w-3.5 h-3.5" /> Snap
+          </button>
+          <button
+            type="button"
+            onClick={onToggleHoverScrub}
+            title="Trục xem trước theo trỏ chuột (Hover Scrub Preview Axis)"
+            className={`px-1.5 py-1 rounded-md border text-[10px] font-bold ${
+              hoverScrub
+                ? "bg-amber-400/20 border-amber-400/60 text-amber-300"
+                : "bg-slate-900 border-slate-700 text-slate-400"
+            }`}
+          >
+            👁 Hover
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectSideClips?.("left")}
+            title="Chọn clip phía bên trái Playhead ([)"
+            className="px-1.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px]"
+          >
+            ⇤ [
+          </button>
+          <button
+            type="button"
+            onClick={() => onSelectSideClips?.("right")}
+            title="Chọn clip phía bên phải Playhead (])"
+            className="px-1.5 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-[10px]"
+          >
+            ] ⇥
           </button>
           <button
             type="button"
@@ -409,7 +485,13 @@ export default function MultiTrackTimeline({
         </div>
 
         {/* Scrollable Ruler + Track Lanes + Playhead */}
-        <div ref={scrollRef} className="flex-1 overflow-x-auto overflow-y-hidden relative bg-[#040814]">
+        <div
+          ref={scrollRef}
+          onPointerMove={(e) => {
+            if (hoverScrub && e.buttons === 0) seekFromPointer(e);
+          }}
+          className="flex-1 overflow-x-auto overflow-y-hidden relative bg-[#040814]"
+        >
           <div style={{ width: `${trackWidth}px` }} className="h-full flex flex-col relative">
             {/* Time Ruler */}
             <div
